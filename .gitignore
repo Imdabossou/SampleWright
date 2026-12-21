@@ -10,3 +10,6 @@ target/
 *.wav
 *.m4a
 *.aiff
+
+# local tools and working files, not part of the project
+/test-audio/
