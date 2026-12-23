@@ -23,6 +23,11 @@ Desktop app that separates songs into stems (Demucs v4 through vendored demucs-r
 
 - Debug builds need `opt-level = 3` for `sw-audio` and `sw-core` (set in `Cargo.toml`), or resampling seven lanes takes minutes.
 - Background jobs must call `request_repaint()` when they finish, or the window stays stale until the mouse moves.
+- Nothing slow on the window's thread: region analysis and previews run in the background (`refresh_analysis`, `Player::preview`).
+- Slice detection needs the audio around a region (`onset::detect_within`). Regions start right on a hit, and without what came before it that hit is not found.
+- Resample loops with `resample_loop`. A plain resample treats the ends as silence, and the loop ticks.
+- The beat tracker works in 20 ms steps. Take the tempo from `Grid::bpm`, never from single beats.
+- A separation takes minutes, and regions can be edited meanwhile: `separate::open` reads the session again before saving it.
 - Don't send `ViewportCommand::Title` every frame. It forces continuous repaints and burns CPU while idle.
 - Model files are checked by size and SHA-256. Changing a model means updating the `models-1` release and the checksums together.
 - Windows and macOS bundles are built by CI but have barely been run on real machines.

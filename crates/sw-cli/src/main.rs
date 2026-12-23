@@ -13,18 +13,38 @@
 //! Processing: `--hp HZ` `--lp HZ` `--slope 12|24|48` `--gate DB` `--normalize`
 //! `--gain DB` `--one-shot` (instead of a loop) `--sensitivity 0..1` (slices).
 //! Output: `--format 16|24|32f` `--rate 44100|48000` `--mono` `--separate-stems`.
+//! Models: `htdemucs_6s` (6 stems, the default), `htdemucs_ft` (4, best quality),
+//! `htdemucs` (4, fast).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sw_audio::filter::{Pass, Slope};
 use sw_audio::wav::Format;
+use sw_core::export::Written;
 use sw_core::{Kind, Region, Session, separate};
 use sw_models::demucs::{self, Device};
 
 struct Args(Vec<String>);
 
+const FLAGS: [&str; 6] = ["--cpu", "--all", "--normalize", "--one-shot", "--mono", "--separate-stems"];
+const OPTIONS: [&str; 14] =
+    ["--model", "--out", "--stems", "--bars", "--from", "--to", "--hp", "--lp", "--slope", "--gate", "--gain", "--sensitivity", "--format", "--rate"];
+
 impl Args {
+    /// Refuses misspelt options, which would otherwise do nothing or swallow the song's name.
+    fn check(&self) -> Result<(), String> {
+        let mut args = self.0.iter().skip(1);
+        while let Some(a) = args.next() {
+            if OPTIONS.contains(&a.as_str()) {
+                args.next().filter(|v| !v.starts_with("--")).ok_or(format!("{a} needs a value"))?;
+            } else if a.starts_with('-') && !FLAGS.contains(&a.as_str()) {
+                return Err(format!("no option {a} (run samplewright-cli without arguments for the list)"));
+            }
+        }
+        Ok(())
+    }
+
     fn opt(&self, name: &str) -> Option<&str> {
         self.0.iter().position(|a| a == name).and_then(|i| self.0.get(i + 1)).map(String::as_str)
     }
@@ -46,7 +66,7 @@ impl Args {
                 continue;
             }
             if a.starts_with("--") {
-                skip = !matches!(a.as_str(), "--cpu" | "--all" | "--normalize" | "--one-shot" | "--mono" | "--separate-stems");
+                skip = OPTIONS.contains(&a.as_str());
                 continue;
             }
             return Some(a);
@@ -63,15 +83,16 @@ fn open(args: &Args) -> Result<Session, String> {
     let song = args.positional().ok_or("which song? (give its path)")?;
     let model = args.opt("--model").unwrap_or("");
     let device = if args.flag("--cpu") { Device::Cpu } else { Device::Auto };
-    let missing = separate::missing_models(if model.is_empty() { "htdemucs_6s" } else { model });
+    let missing = separate::missing_models_for(Path::new(song), model);
     if !missing.is_empty() {
         return Err(format!(
-            "missing model files: {} (run `samplewright-cli models download`)",
-            missing.iter().map(|a| a.file).collect::<Vec<_>>().join(", ")
+            "missing model files: {} (run `samplewright-cli models download{}`)",
+            missing.iter().map(|a| a.file).collect::<Vec<_>>().join(", "),
+            if missing.iter().all(|a| a.default) { "" } else { " --all" }
         ));
     }
     let t = std::time::Instant::now();
-    let s = separate::open(Path::new(song), model, device, &progress).map_err(|e| e.to_string())?;
+    let s = separate::open(Path::new(song), model, device, &progress, &std::sync::atomic::AtomicBool::new(false)).map_err(|e| e.to_string())?;
     eprintln!("\r{:<40}", format!("ready in {:.1} s", t.elapsed().as_secs_f64()));
     Ok(s)
 }
@@ -80,7 +101,11 @@ fn models(args: &Args) -> Result<(), String> {
     if args.0.get(1).map(String::as_str) == Some("download") {
         for a in sw_models::download::ASSETS.iter().filter(|a| (a.default || args.flag("--all")) && sw_models::find_model(a.file).is_err()) {
             eprintln!("downloading {} ({} MB)", a.file, a.size / 1_000_000);
-            sw_models::download::download(a, &mut |done, total| eprint!("\r  {:.0}%", done as f64 * 100.0 / total as f64)).map_err(|e| e.to_string())?;
+            sw_models::download::download(a, &mut |done, total| {
+                eprint!("\r  {:.0}%", done as f64 * 100.0 / total as f64);
+                true
+            })
+            .map_err(|e| e.to_string())?;
             eprintln!();
         }
     }
@@ -102,7 +127,7 @@ fn info(s: &Session) {
     println!("  stems    {}", s.stems.join(", "));
     println!("  length   {:.1} s", s.duration);
     match (s.grid.bpm(), s.grid.beats_per_bar()) {
-        (Some(b), Some(n)) => println!("  tempo    {b:.1} bpm, {n} beats per bar, {} bars", s.grid.downbeats.len()),
+        (Some(b), Some(n)) => println!("  tempo    {b:.1} bpm{}, {n} beats per bar, {} bars", if s.is_steady() { " (steady)" } else { "" }, s.grid.downbeats.len()),
         _ => println!("  tempo    no steady beat found"),
     }
 }
@@ -117,17 +142,16 @@ fn region(s: &Session, args: &Args) -> Result<Region, String> {
     let (start, end) = if let Some(bars) = args.opt("--bars") {
         let (a, b) = bars.split_once('-').unwrap_or((bars, bars));
         let (a, b): (usize, usize) = (a.parse().map_err(|_| "--bars A-B")?, b.parse().map_err(|_| "--bars A-B")?);
-        let d = &s.grid.downbeats;
-        if a == 0 || b < a || a > d.len() {
-            return Err(format!("bars run from 1 to {}", d.len()));
-        }
-        let end = d.get(b).copied().unwrap_or_else(|| s.grid.snap(s.duration, sw_core::grid::Snap::Bar).min(s.duration));
-        (d[a - 1], end)
+        let (start, end) = s.grid.bar_range(a, b).ok_or_else(|| format!("bars run from 1 to {}", s.grid.downbeats.len()))?;
+        (start, end.min(s.duration))
     } else {
         let from = args.num("--from")?.ok_or("give --bars A-B or --from/--to")?;
         let to = args.num("--to")?.ok_or("--to is missing")?;
-        (from, to)
+        (from.max(0.0), to.min(s.duration))
     };
+    if end - start < 0.01 {
+        return Err(format!("nothing between {start:.2} and {end:.2} s (the song is {:.2} s long)", s.duration));
+    }
     let mut r = Region::new(s.next_region_id(), start, end, stems);
     if args.flag("--one-shot") {
         r.kind = Kind::OneShot;
@@ -135,7 +159,8 @@ fn region(s: &Session, args: &Args) -> Result<Region, String> {
     let slope = match args.opt("--slope") {
         Some("12") => Slope::Db12,
         Some("48") => Slope::Db48,
-        _ => Slope::Db24,
+        Some("24") | None => Slope::Db24,
+        Some(v) => return Err(format!("--slope 12, 24 or 48, not {v}")),
     };
     if let Some(f) = args.num("--hp")? {
         r.chain.filters.highpass = Pass { on: true, freq: f as f32, slope };
@@ -165,6 +190,9 @@ fn output(s: &mut Session, args: &Args) -> Result<PathBuf, String> {
         Some(f) => return Err(format!("--format 16, 24 or 32f, not {f}")),
     };
     if let Some(r) = args.num("--rate")? {
+        if !(8_000.0..=192_000.0).contains(&r) {
+            return Err(format!("--rate is in Hz, like 44100 or 48000, not {r}"));
+        }
         s.export.sample_rate = r as u32;
     }
     s.export.mono = args.flag("--mono");
@@ -172,15 +200,22 @@ fn output(s: &mut Session, args: &Args) -> Result<PathBuf, String> {
     Ok(args.opt("--out").map(PathBuf::from).unwrap_or_else(|| s.export_dir()))
 }
 
-fn report(files: &[PathBuf]) {
-    for f in files {
+fn report(w: &Written) {
+    for f in &w.files {
         println!("{}", f.display());
     }
-    eprintln!("{} file(s) written", files.len());
+    eprintln!("{} file(s) written", w.files.len());
+    if w.clipped > 0 {
+        eprintln!("warning: {} of them clip (too loud for the format): lower --gain, or use --normalize or --format 32f", w.clipped);
+    }
 }
 
 fn run() -> Result<(), String> {
-    let args = Args(std::env::args().skip(1).collect());
+    let args = std::env::args_os().skip(1).map(|a| a.into_string().map_err(|a| format!("this name is not valid Unicode: {}", a.display())));
+    let args = Args(args.collect::<Result<_, _>>()?);
+    if matches!(args.0.first().map(String::as_str), Some("models" | "separate" | "info" | "stems" | "loop" | "slice")) {
+        args.check()?;
+    }
     match args.0.first().map(String::as_str) {
         Some("models") => models(&args),
         Some("separate" | "info") => {

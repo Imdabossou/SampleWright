@@ -7,6 +7,7 @@
 
 mod app;
 mod filter_view;
+mod history;
 mod icon;
 mod player;
 mod system_accent;
@@ -14,7 +15,8 @@ mod theme;
 mod timeline;
 
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().collect();
+    // lossy: file names need not be valid Unicode
+    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(i) = args.iter().position(|a| a == "--write-icon") {
         // packaging helper: samplewright --write-icon out.png [size]
         let path = args.get(i + 1).map_or("samplewright.png", |s| s.as_str());

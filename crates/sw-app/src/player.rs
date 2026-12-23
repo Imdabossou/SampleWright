@@ -77,8 +77,8 @@ impl Player {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn interleave(a: &Audio, rate: u32) -> Vec<f32> {
-        let a = if a.sample_rate == rate { a.clone() } else { a.resample(rate) };
+    fn interleave(a: &Audio, rate: u32, looped: bool) -> Vec<f32> {
+        let a = if looped { a.resample_loop(rate) } else { a.resample(rate) };
         let (l, r) = (&a.channels[0], a.channels.get(1).unwrap_or(&a.channels[0]));
         l.iter().zip(r).flat_map(|(l, r)| [*l, *r]).collect()
     }
@@ -92,14 +92,24 @@ impl Player {
             s.gains.clear();
             s.pos = 0;
         }
+        self.loading = None;
+        self.frames = 0;
+        if lanes.is_empty() {
+            return;
+        }
         let rate = self.rate;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             use rayon::prelude::*;
-            let bufs = lanes.par_iter().map(|a| Arc::new(Self::interleave(a, rate))).collect();
+            let bufs = lanes.par_iter().map(|a| Arc::new(Self::interleave(a, rate, false))).collect();
             let _ = tx.send(bufs);
         });
         self.loading = Some(rx);
+    }
+
+    /// Something is being prepared: keep calling [`Player::poll`].
+    pub fn busy(&self) -> bool {
+        self.loading.is_some() || self.rendering.is_some()
     }
 
     pub fn ready(&self) -> bool {
@@ -175,7 +185,7 @@ impl Player {
     pub fn set_loop(&mut self, range: Option<(f64, f64)>) {
         let rate = self.rate as f64;
         let mut s = self.lock();
-        s.looping = range.map(|(a, b)| ((a.max(0.0) * rate) as usize, (b.max(0.0) * rate) as usize)).filter(|(a, b)| b > a);
+        s.looping = range.map(|(a, b)| ((a.max(0.0) * rate) as usize, ((b.max(0.0) * rate) as usize).min(self.frames))).filter(|(a, b)| b > a);
         if let Some((a, b)) = s.looping
             && (s.pos < a || s.pos >= b)
         {
@@ -183,16 +193,24 @@ impl Player {
         }
     }
 
-    /// Plays `audio` (a rendered region starting at song time `start`) on loop,
-    /// replacing the previous preview once it is ready.
-    pub fn preview(&mut self, audio: Audio, start: f64) {
+    /// Plays what `render` makes (a region starting at song time `start`) on
+    /// loop, replacing the previous preview once it is ready. `restart` plays it
+    /// from its beginning; without it, an edit is heard where the loop is now.
+    /// `seamless` audio is a loop whose end flows into its start.
+    pub fn preview(&mut self, start: f64, seamless: bool, restart: bool, render: impl FnOnce() -> Audio + Send + 'static) {
+        if restart {
+            let mut s = self.lock();
+            s.preview = None;
+            s.preview_pos = 0;
+            s.playing = false;
+        }
         self.preview_on = true;
         self.preview_start = start;
         self.preview_gen += 1;
         let (generation, rate) = (self.preview_gen, self.rate);
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send((generation, Arc::new(Self::interleave(&audio, rate))));
+            let _ = tx.send((generation, Arc::new(Self::interleave(&render(), rate, seamless))));
         });
         self.rendering = Some(rx);
     }

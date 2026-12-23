@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sw_audio::Audio;
 use sw_audio::wav::{self, Format};
 
-use crate::{Kind, Region, Result, SAMPLE_RATE, Session, Stems, slice};
+use crate::{Error, Kind, Region, Result, Session, Stems, slice};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -31,8 +31,37 @@ impl Default for Settings {
 /// Keeps file names portable: letters, digits, space, `-`, `_`, `+`, `#` and `.`.
 pub fn sanitize(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_alphanumeric() || " -_+#.".contains(c) { c } else { '_' }).collect();
-    let t = t.trim().trim_matches('.').to_string();
-    if t.is_empty() { "untitled".into() } else { t }
+    // Windows drops dots and spaces at the end; file names stop at 255 bytes
+    let ends = |c: char| c == '.' || c.is_whitespace();
+    let t = t.trim_matches(ends);
+    let cut = (0..=t.len().min(90)).rev().find(|&i| t.is_char_boundary(i)).unwrap_or(0);
+    let t = t[..cut].trim_end_matches(ends);
+    if t.is_empty() { "untitled".into() } else { t.to_string() }
+}
+
+/// What an export wrote.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Written {
+    pub files: Vec<PathBuf>,
+    /// How many of them were louder than their format can hold, so their peaks
+    /// are cut off.
+    pub clipped: usize,
+}
+
+impl Written {
+    fn save(&mut self, path: PathBuf, audio: &Audio, format: Format) -> Result<()> {
+        wav::write(&path, audio, format)?;
+        if format != Format::Float32 && audio.peak() > 1.0 {
+            self.clipped += 1;
+        }
+        self.files.push(path);
+        Ok(())
+    }
+
+    pub fn add(&mut self, other: Written) {
+        self.files.extend(other.files);
+        self.clipped += other.clipped;
+    }
 }
 
 /// The default export folder for a song.
@@ -50,7 +79,7 @@ impl Session {
     /// The tempo and position part of a name: "120bpm_bars09-16", or the
     /// time in seconds when the region is not on bar lines.
     pub fn position_label(&self, r: &Region) -> String {
-        let bpm = self.grid.bpm().map(|b| format!("{}bpm_", b.round() as i64)).unwrap_or_default();
+        let bpm = self.grid.bpm_label().map(|b| format!("{b}bpm_")).unwrap_or_default();
         match self.grid.bars_of(r.start, r.end) {
             Some((a, b)) if a == b => format!("{bpm}bar{a:02}"),
             Some((a, b)) => format!("{bpm}bars{a:02}-{b:02}"),
@@ -58,38 +87,62 @@ impl Session {
         }
     }
 
-    fn prepare(&self, a: Audio) -> Audio {
-        let mut a = if self.export.sample_rate != SAMPLE_RATE { a.resample(self.export.sample_rate) } else { a };
+    fn prepare(&self, a: &Audio, looped: bool) -> Audio {
+        let rate = self.export.sample_rate;
+        let mut a = if looped { a.resample_loop(rate) } else { a.resample(rate) };
         if self.export.mono {
             a.channels = vec![a.mono()];
         }
         a
     }
 
-    /// Exports a region into `dir`, returning the files written.
-    pub fn export_region(&self, stems: &Stems, r: &Region, dir: &Path) -> Result<Vec<PathBuf>> {
+    /// [`Session::prepare`] for a region's sample. Resampling and mixing to mono
+    /// change the peak, so normalising is done on the result.
+    fn finish(&self, r: &Region, a: &Audio) -> Audio {
+        let mut a = self.prepare(a, r.kind == Kind::Loop);
+        if r.chain.normalize {
+            sw_audio::edit::normalize(&mut a.channels, r.chain.normalize_db);
+        }
+        a
+    }
+
+    /// Ends the file names of a region that would otherwise overwrite those of
+    /// an earlier one with the same name and position: "", "_2", "_3"...
+    fn twin_suffix(&self, r: &Region) -> String {
+        let key = |r: &Region| (sanitize(&r.name).to_lowercase(), self.position_label(r), r.kind == Kind::Slices);
+        let Some(at) = self.regions.iter().position(|o| o.id == r.id) else { return String::new() };
+        match self.regions[..at].iter().filter(|o| key(o) == key(r)).count() {
+            0 => String::new(),
+            n => format!("_{}", n + 1),
+        }
+    }
+
+    /// Exports a region into `dir`.
+    pub fn export_region(&self, stems: &Stems, r: &Region, dir: &Path) -> Result<Written> {
+        if let Some(gone) = r.stems.iter().find(|s| stems.get(s).is_none()) {
+            return Err(Error::Other(format!("\"{}\" uses the {gone} stem, which these stems don't have. Untick it, or switch back to the model that has it.", r.name)));
+        }
+        let twin = self.twin_suffix(r);
         let song = sanitize(&self.title);
         let groups: Vec<Vec<String>> =
             if self.export.separate_stems && r.stems.len() > 1 { r.stems.iter().map(|s| vec![s.clone()]).collect() } else { vec![r.stems.clone()] };
-        let mut written = Vec::new();
+        let mut written = Written::default();
         for lanes in groups {
             let who = if lanes.len() == 1 && lanes[0] != r.name && r.stems.len() > 1 { format!("{}_{}", sanitize(&r.name), lanes[0]) } else { sanitize(&r.name) };
             match r.kind {
                 Kind::Loop | Kind::OneShot => {
-                    let path = dir.join(format!("{song}_{who}_{}.wav", self.position_label(r)));
-                    wav::write(&path, &self.prepare(r.render(stems, &lanes)), self.export.format)?;
-                    written.push(path);
+                    let path = dir.join(format!("{song}_{who}_{}{twin}.wav", self.position_label(r)));
+                    written.save(path, &self.finish(r, &r.render(stems, &lanes)), self.export.format)?;
                 }
                 Kind::Slices => {
                     // detect on everything the region holds, cut each lane at the same points
                     let cuts = slice::detect(r, stems);
                     let p = r.process(stems, &lanes);
-                    let sub = dir.join(format!("{song}_{who}_slices_{}", self.position_label(r)));
+                    let sub = dir.join(format!("{song}_{who}_slices_{}{twin}", self.position_label(r)));
                     for (i, s) in cuts.iter().enumerate() {
                         let label = s.label.as_deref().map(|l| format!("_{l}")).unwrap_or_default();
                         let path = sub.join(format!("{who}_{:02}{label}.wav", i + 1));
-                        wav::write(&path, &self.prepare(slice::render(r, &p, s)), self.export.format)?;
-                        written.push(path);
+                        written.save(path, &self.finish(r, &slice::render(r, &p, s)), self.export.format)?;
                     }
                 }
             }
@@ -98,14 +151,13 @@ impl Session {
     }
 
     /// Exports whole stems (the full song length, unprocessed).
-    pub fn export_stems(&self, stems: &Stems, names: &[String], dir: &Path) -> Result<Vec<PathBuf>> {
+    pub fn export_stems(&self, stems: &Stems, names: &[String], dir: &Path) -> Result<Written> {
         let song = sanitize(&self.title);
-        let mut written = Vec::new();
+        let mut written = Written::default();
         for n in names {
             if let Some(a) = stems.get(n) {
                 let path = dir.join(format!("{song}_{n}.wav"));
-                wav::write(&path, &self.prepare((**a).clone()), self.export.format)?;
-                written.push(path);
+                written.save(path, &self.prepare(a, false), self.export.format)?;
             }
         }
         Ok(written)
@@ -115,7 +167,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Grid, MIX};
+    use crate::{Grid, MIX, SAMPLE_RATE};
     use std::sync::Arc;
 
     #[test]
@@ -123,6 +175,8 @@ mod tests {
         assert_eq!(sanitize("AC/DC: Back in Black?"), "AC_DC_ Back in Black_");
         assert_eq!(sanitize("..."), "untitled");
         assert_eq!(sanitize("bass+drums C#2"), "bass+drums C#2");
+        assert_eq!(sanitize(" Wait for it . . "), "Wait for it");
+        assert!(sanitize(&"長い".repeat(100)).len() <= 90);
     }
 
     #[test]
@@ -130,7 +184,7 @@ mod tests {
         let beats: Vec<f64> = (0..32).map(|i| i as f64 * 0.5).collect();
         let grid = Grid { downbeats: beats.iter().step_by(4).copied().collect(), beats };
         let tmp = std::env::temp_dir().join(format!("sw-export-{}", std::process::id()));
-        let s = Session {
+        let mut s = Session {
             format: 1,
             source: "x.mp3".into(),
             title: "Demo: Song".into(),
@@ -139,6 +193,7 @@ mod tests {
             device: String::new(),
             duration: 16.0,
             grid,
+            tracked: None,
             regions: vec![],
             export: Settings { sample_rate: 48_000, ..Default::default() },
             dir: tmp.clone(),
@@ -148,12 +203,36 @@ mod tests {
         stems.0.insert("bass".into(), Arc::new(Audio::new(SAMPLE_RATE, vec![x.clone(), x.clone()])));
         stems.0.insert(MIX.into(), Arc::new(Audio::new(SAMPLE_RATE, vec![x.clone(), x])));
         let r = Region::new(1, 2.0, 6.0, vec!["bass".into()]);
-        let files = s.export_region(&stems, &r, &tmp).unwrap();
+        let files = s.export_region(&stems, &r, &tmp).unwrap().files;
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name().unwrap().to_string_lossy(), "Demo_ Song_bass_120bpm_bars02-03.wav");
         let back = sw_audio::decode(&files[0]).unwrap();
         assert_eq!(back.sample_rate, 48_000);
         assert_eq!(back.frames(), 4 * 48_000);
+
+        // a second region in the same place gets its own file
+        let mut twin = Region { id: 2, kind: Kind::OneShot, ..r.clone() };
+        s.regions = vec![r.clone(), twin.clone()];
+        let name = |w: Written| w.files[0].file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(name(s.export_region(&stems, &r, &tmp).unwrap()), "Demo_ Song_bass_120bpm_bars02-03.wav");
+        assert_eq!(name(s.export_region(&stems, &twin, &tmp).unwrap()), "Demo_ Song_bass_120bpm_bars02-03_2.wav");
+
+        // the peak asked for is the peak in the file, whatever the format
+        twin.chain.normalize = true;
+        s.export.mono = true;
+        let one_sided = Audio::new(SAMPLE_RATE, vec![(0..SAMPLE_RATE as usize * 16).map(|i| (i as f32 * 0.9).sin() * 0.3).collect(), vec![0.0; SAMPLE_RATE as usize * 16]]);
+        stems.0.insert("bass".into(), Arc::new(one_sided));
+        let w = s.export_region(&stems, &twin, &tmp).unwrap();
+        assert!((sw_audio::decode(&w.files[0]).unwrap().peak() - sw_audio::db_to_gain(-1.0)).abs() < 1e-3);
+        assert_eq!(w.clipped, 0);
+        twin.chain.normalize = false;
+        twin.chain.gain_db = 24.0;
+        assert_eq!(s.export_region(&stems, &twin, &tmp).unwrap().clipped, 1);
+
+        // a stem the model does not have is an error, not a silent file
+        twin.stems.push("guitar".into());
+        assert_eq!(s.missing_stems(&twin), ["guitar"]);
+        assert!(s.export_region(&stems, &twin, &tmp).unwrap_err().to_string().contains("guitar"));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

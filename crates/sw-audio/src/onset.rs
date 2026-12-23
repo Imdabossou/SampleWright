@@ -38,8 +38,14 @@ impl Default for Settings {
     }
 }
 
-/// Onset strength per hop (spectral flux, normalised to 0..1).
-pub fn novelty(x: &[f32]) -> Vec<f32> {
+/// Quieter than this (RMS) is what separation leaves in silence, not a note.
+const SILENCE_DB: f32 = -70.0;
+/// Attacks this close to an edge of the range belong to the downbeat there: the
+/// one at the start is in, the one at the end is not.
+const EDGE_MS: f32 = 30.0;
+
+/// Onset strength per hop (spectral flux).
+fn novelty(x: &[f32]) -> Vec<f32> {
     let window: Vec<f32> = (0..FRAME).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / FRAME as f64).cos()) as f32).collect();
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FRAME);
     let mut input = fft.make_input_vec();
@@ -66,12 +72,7 @@ pub fn novelty(x: &[f32]) -> Vec<f32> {
         }
         flux.push(sum);
     }
-    // the first frame rises from silence by definition
-    if let Some(f) = flux.first_mut() {
-        *f = 0.0;
-    }
-    let max = flux.iter().copied().fold(0f32, f32::max).max(1e-9);
-    flux.iter().map(|v| v / max).collect()
+    flux
 }
 
 /// RMS envelope over `HOP`-sized blocks.
@@ -81,17 +82,35 @@ fn envelope(x: &[f32]) -> Vec<f32> {
 
 /// Finds the onsets of mono audio at `sr`.
 pub fn detect(x: &[f32], sr: u32, s: &Settings) -> Vec<Onset> {
-    if x.len() < HOP * 4 {
+    detect_within(x, sr, s, 0, x.len())
+}
+
+/// Finds the onsets in frames `from..to` of `x`. The audio around the range
+/// tells a hit right on its first beat from a sound that was already ringing.
+/// An onset may start a few ms before `from`, so its attack is whole.
+pub fn detect_within(x: &[f32], sr: u32, s: &Settings, from: usize, to: usize) -> Vec<Onset> {
+    let to = to.min(x.len());
+    if to.saturating_sub(from) < HOP * 4 {
         return Vec::new();
     }
-    let nov = novelty(x);
+    let mut nov = novelty(x);
+    if from > 0 {
+        // the cut at the start of the context is not an attack
+        for v in nov.iter_mut().take((FRAME / 2 / HOP + 1).min(from / HOP)) {
+            *v = 0.0;
+        }
+    }
     let fps = sr as f32 / HOP as f32;
+    let edge = ((EDGE_MS / 1000.0 * sr as f32) as usize).min((to - from) / 8);
+    let (first, last) = (from.saturating_sub(edge) / HOP, (to / HOP + 1).min(nov.len()));
+    let max = nov[first..last].iter().copied().fold(0f32, f32::max).max(1e-9);
+    nov.iter_mut().for_each(|v| *v /= max);
     let avg_w = (0.1 * fps) as usize; // 100 ms either side
     let gap = ((s.min_gap_ms / 1000.0 * fps) as usize).max(1);
     // sensitivity 1 -> threshold 0.02 above the local mean, 0 -> 0.4
     let delta = 0.4 * (1.0 - s.sensitivity.clamp(0.0, 1.0)).powi(2) + 0.02;
     let mut peaks: Vec<usize> = Vec::new();
-    for i in 1..nov.len().saturating_sub(1) {
+    for i in first..last {
         let (a, b) = (i.saturating_sub(avg_w), (i + avg_w + 1).min(nov.len()));
         let mean = nov[a..b].iter().sum::<f32>() / (b - a) as f32;
         let local_max = nov[i.saturating_sub(3)..(i + 4).min(nov.len())].iter().all(|&v| v <= nov[i]);
@@ -110,13 +129,15 @@ pub fn detect(x: &[f32], sr: u32, s: &Settings) -> Vec<Onset> {
     let env = envelope(x);
     let max_len = (s.max_len_ms / 1000.0 * sr as f32) as usize;
     let decay = crate::db_to_gain(-s.decay_db.abs());
-    let starts: Vec<usize> = peaks
+    let mut starts: Vec<usize> = peaks
         .iter()
         .map(|&p| {
-            // back to the quiet point before the attack: the last block, in the
-            // 50 ms before the flux peak, that is near that stretch's minimum
-            let hi = p.min(env.len().saturating_sub(1));
-            let lo = p.saturating_sub((0.05 * fps) as usize).min(hi);
+            // back to the quiet point before the attack: the last block around
+            // the flux peak (which comes up to 15 ms before the attack) that is
+            // near that stretch's minimum. Not further back: the blocks of a low
+            // bass note dip too, and the slice would start with the note before.
+            let hi = (p + 2).min(env.len().saturating_sub(1));
+            let lo = p.saturating_sub((0.02 * fps) as usize).min(hi);
             let w = &env[lo..=hi];
             let (min, max) = (w.iter().copied().fold(f32::MAX, f32::min), w.iter().copied().fold(0f32, f32::max));
             let quiet = min + 0.05 * (max - min);
@@ -124,12 +145,27 @@ pub fn detect(x: &[f32], sr: u32, s: &Settings) -> Vec<Onset> {
             hop * HOP
         })
         .collect();
+    // close attacks can look back past each other: keep them in order
+    for k in 1..starts.len() {
+        starts[k] = starts[k].max(starts[k - 1]);
+    }
+    let silence = crate::db_to_gain(SILENCE_DB);
     let mut out = Vec::with_capacity(starts.len());
     for (k, &start) in starts.iter().enumerate() {
-        let next = starts.get(k + 1).copied().unwrap_or(x.len()).min(x.len());
+        let next = starts.get(k + 1).copied().unwrap_or(to).min(to);
         let limit = next.min(start + max_len);
+        // the attack itself: the first block at half the level it rises to
+        let near = &env[(start / HOP).min(env.len() - 1)..(peaks[k] + 6).min(env.len())];
+        let top = near.iter().copied().fold(0f32, f32::max);
+        let attack = start + near.iter().position(|&v| v >= top * 0.5).unwrap_or(0) * HOP;
+        if limit <= start || attack + edge < from || attack + edge > to {
+            continue;
+        }
         let (h0, h1) = (start / HOP, limit.div_ceil(HOP).min(env.len()));
         let peak = env[h0..h1].iter().copied().fold(0f32, f32::max);
+        if peak < silence {
+            continue;
+        }
         let peak_at = env[h0..h1].iter().position(|&v| v == peak).unwrap_or(0) + h0;
         let end = (peak_at..h1).find(|&h| env[h] < peak * decay).map_or(limit, |h| (h * HOP).min(limit));
         if end > start {
@@ -171,5 +207,61 @@ mod tests {
         }
         // each note stops at the next one
         assert!(found[2].end <= found[3].start);
+    }
+
+    #[test]
+    fn a_hit_on_the_first_beat_counts_and_the_next_bars_does_not() {
+        let sr = 44_100;
+        let x = plucks(&[0.5, 1.0, 1.5, 2.0, 2.5], sr, 3.0);
+        let at = |t: f32| (t * sr as f32) as usize;
+        // bar 0.5..2.5 with audio around it, and the same with the bar line 10 ms late or early
+        for off in [-0.01f32, 0.0, 0.01] {
+            let found = detect_within(&x, sr, &Settings::default(), at(0.5 + off), at(2.5 + off));
+            assert_eq!(found.len(), 4, "bar line off by {off}: {found:?}");
+            assert!(found[0].start <= at(0.5) + 64, "{found:?}");
+        }
+        // a song that starts on its first hit has nothing before it
+        assert_eq!(detect(&x[at(0.5)..at(2.4)], sr, &Settings::default()).len(), 4);
+        // a range that starts while a note rings does not start with an onset
+        let found = detect_within(&x, sr, &Settings::default(), at(0.7), at(2.4));
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn silence_has_no_notes() {
+        let mut s = 1u32;
+        let mut noise = |g: f32| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f32 / u32::MAX as f32 - 0.5) * g
+        };
+        let x: Vec<f32> = (0..88_200).map(|i| noise(if i % 9000 < 3000 { 2e-5 } else { 1e-6 })).collect();
+        assert_eq!(detect(&x, 44_100, &Settings::default()), vec![]);
+    }
+
+    #[test]
+    fn any_settings_on_any_audio_stay_in_order() {
+        let mut s = 7u32;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s as f32 / u32::MAX as f32
+        };
+        for _ in 0..60 {
+            // bursts a few ms apart, as in a drum roll
+            let (mut x, mut level) = (vec![0f32; 30_000], 0.0);
+            for (i, v) in x.iter_mut().enumerate() {
+                if i % 256 == 0 {
+                    level = if rnd() < 0.4 { rnd().powi(3) } else { level * 0.6 };
+                }
+                *v = (rnd() - 0.5) * level;
+            }
+            let set = Settings { sensitivity: 1.0, min_gap_ms: 10.0, decay_db: 6.0, max_len_ms: 100.0 };
+            let found = detect(&x, 44_100, &set);
+            assert!(found.iter().all(|o| o.end > o.start && o.end <= x.len()));
+            assert!(found.windows(2).all(|w| w[0].end <= w[1].start), "{found:?}");
+        }
     }
 }

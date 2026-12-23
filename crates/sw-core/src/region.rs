@@ -79,8 +79,9 @@ pub struct Region {
 /// Audio kept before a region so the filters have settled by its start, and
 /// the loop crossfade has something to blend in.
 const PRE_ROLL: f64 = 0.5;
-/// Audio kept after it for the gate's lookahead.
-const POST_ROLL: f64 = 0.01;
+/// Audio kept after it, for the gate's lookahead and for a loop crossfade at the
+/// start of the song.
+const POST_ROLL: f64 = 0.25;
 
 /// A region's audio processed by the filters, gate and gain but not yet cut:
 /// `audio` starts `pre` frames before the region and runs `len` frames

@@ -41,14 +41,23 @@ pub fn normalize(channels: &mut [Vec<f32>], peak_db: f32) {
 /// blended into the audio that led into `start`, so the end flows into the
 /// beginning exactly as the song did. Returns the loop.
 ///
-/// With less than `xfade` frames of audio before `start`, the crossfade is
-/// shortened to what is there.
+/// At the very start of a song there is nothing before `start` to blend in. Then
+/// the audio that follows `end` is faded into the loop's first frames instead.
 pub fn seamless_loop(x: &[f32], start: usize, end: usize, xfade: usize) -> Vec<f32> {
     let end = end.min(x.len());
     let start = start.min(end);
     let mut out = x[start..end].to_vec();
-    let xf = xfade.min(start).min(out.len() / 2);
     let n = out.len();
+    let want = xfade.min(n / 2);
+    let (before, after) = (want.min(start), want.min(x.len() - end));
+    if before < want && after > before {
+        for (i, v) in out.iter_mut().enumerate().take(after) {
+            let t = (i + 1) as f32 / (after + 1) as f32;
+            *v = x[end + i] * curve(1.0 - t) + *v * curve(t);
+        }
+        return out;
+    }
+    let xf = before;
     for i in 0..xf {
         let t = (i + 1) as f32 / (xf + 1) as f32;
         let tail = x[end - xf + i];
@@ -95,6 +104,17 @@ mod tests {
         assert!(jump < 0.02 && jump_plain > 0.1, "{jump} vs {jump_plain}");
         // untouched away from the end
         assert_eq!(&l[..9_000], &x[a..a + 9_000]);
+    }
+
+    #[test]
+    fn loop_at_the_start_of_a_song_joins_smoothly() {
+        let x: Vec<f32> = (0..20_000).map(|i| (i as f32 * 0.0137).cos()).collect();
+        let l = seamless_loop(&x, 0, 10_300, 256);
+        assert_eq!(l.len(), 10_300);
+        assert!((x[10_299] - x[0]).abs() > 0.1, "a plain cut clicks");
+        assert!((l[10_299] - l[0]).abs() < 0.03, "{} vs {}", l[10_299], l[0]);
+        // nothing on either side: a plain cut, not a panic
+        assert_eq!(seamless_loop(&x, 0, 20_000, 256), x);
     }
 
     #[test]

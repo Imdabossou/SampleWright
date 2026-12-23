@@ -114,3 +114,44 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     });
     out
 }
+
+/// Resamples one channel of a loop as if it repeated for ever, so its end still
+/// flows into its start.
+pub fn resample_loop(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || x.is_empty() {
+        return x.to_vec();
+    }
+    let want = (x.len() as f64 * to as f64 / from as f64).round() as usize;
+    let g = gcd(from as u64, to as u64);
+    let (step, phases) = ((from as u64 / g) as usize, (to as u64 / g) as usize);
+    // a whole number of output samples, and longer than the filter
+    let reach = (3000.0 * (from as f64 / to as f64).max(1.0)) as usize;
+    let k = reach.div_ceil(step);
+    let (pad, skip) = (k * step, k * phases);
+    let n = x.len();
+    let first = (n - pad % n) % n;
+    let wrapped: Vec<f32> = (0..n + 2 * pad).map(|i| x[(first + i) % n]).collect();
+    resample(&wrapped, from, to)[skip..skip + want].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loops_stay_seamless() {
+        // 100 whole periods in one second: repeats perfectly, and starts away from zero
+        let x: Vec<f32> = (0..44_100).map(|i| (2.0 * std::f64::consts::PI * 100.0 * i as f64 / 44_100.0).cos() as f32).collect();
+        for to in [48_000u32, 96_000, 22_050] {
+            let y = resample_loop(&x, 44_100, to);
+            assert_eq!(y.len(), to as usize);
+            let worst = |y: &[f32]| {
+                y.iter().enumerate().map(|(i, v)| (v - (2.0 * std::f64::consts::PI * 100.0 * i as f64 / to as f64).cos() as f32).abs()).fold(0f32, f32::max)
+            };
+            assert!(worst(&y) < 1e-3, "{to}: {}", worst(&y));
+            let plain = worst(&resample(&x, 44_100, to));
+            assert!(plain > 0.02, "a plain resample ticks at the ends: {plain}");
+        }
+        assert_eq!(resample_loop(&x[..50], 44_100, 48_000).len(), 54);
+    }
+}

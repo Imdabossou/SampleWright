@@ -261,9 +261,7 @@ impl Timeline {
                 self.drag = Some(Drag::Seek);
             } else if let Some((id, edge)) = region_at(pos, self, &s.regions) {
                 ev.select_region = Some(Some(id));
-                if double {
-                    ev.preview_region = Some(id);
-                } else if let Some(start) = edge {
+                if let Some(start) = edge {
                     self.drag = Some(Drag::Edge { id, start });
                 } else if let Some(r) = s.regions.iter().find(|r| r.id == id) {
                     self.drag = Some(Drag::Move { id, grab: x2t(pos.x, self) - r.start, moved: false });
@@ -308,9 +306,12 @@ impl Timeline {
                     if let Some(r) = s.regions.iter_mut().find(|r| r.id == id) {
                         let len = r.duration();
                         let start = snap(t - grab, self).clamp(0.0, (duration - len).max(0.0));
-                        if (start - r.start).abs() > 1e-9 && (moved || (t - grab - r.start).abs() * self.pps as f64 > 3.0) {
+                        // whole bars stay whole bars, even if the next ones are a little longer
+                        let end = if mods.alt || self.snap == Snap::Off { Some(start + len) } else { s.grid.moved_end(r.start, r.end, start) };
+                        if let Some(end) = end.filter(|e| *e <= duration + 1e-6)
+                            && (start - r.start).abs() > 1e-9 && (moved || (t - grab - r.start).abs() * self.pps as f64 > 3.0) {
                             r.start = start;
-                            r.end = start + len;
+                            r.end = end;
                             ev.region_changed = true;
                             self.drag = Some(Drag::Move { id, grab, moved: true });
                         }
@@ -340,6 +341,13 @@ impl Timeline {
                 }
             }
             self.drag = None;
+            // (a double click counts when its button comes up)
+            if double
+                && inside
+                && let Some((id, _)) = hover.and_then(|pos| region_at(pos, self, &s.regions))
+            {
+                ev.preview_region = Some(id);
+            }
         }
         if resp.hovered()
             && let Some(pos) = hover
@@ -371,7 +379,8 @@ impl Timeline {
             }
         }
         let bar_px = beat_px * s.grid.beats_per_bar().unwrap_or(4) as f32;
-        let label_every = (1..).map(|k| 1usize << k >> 1).find(|&k| bar_px * k as f32 > 34.0).unwrap_or(64);
+        // with no tempo there is no bar width: label every bar there is
+        let label_every = if bar_px > 0.0 { (0..12).map(|k| 1usize << k).find(|&k| bar_px * k as f32 > 34.0).unwrap_or(1 << 12) } else { 1 };
         clip.rect_filled(Rect::from_min_max(pos2(x0, rect.top()), pos2(rect.right(), lanes_top)), 0.0, pal.ruler);
         for (k, &d) in s.grid.downbeats.iter().enumerate() {
             if d < t_from - 10.0 || d > t_to {

@@ -6,6 +6,8 @@
 //! Weights are Meta's official checkpoints converted to safetensors
 //! (docs/MODELS.md; `demucs/<model>.safetensors` in a model directory). Input and output are stereo at 44.1 kHz.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use burn::backend::wgpu::{RuntimeOptions, WgpuDevice, graphics::AutoGraphicsApi, init_setup};
 use burn::backend::{NdArray, Wgpu};
 use burn::prelude::Backend as BurnBackend;
@@ -67,12 +69,20 @@ fn info(model: &str) -> Result<&'static ModelInfo> {
     })
 }
 
-struct Progress<'a>(&'a (dyn Fn(f64) + Sync));
+struct Progress<'a> {
+    report: &'a (dyn Fn(f64) + Sync),
+    cancel: &'a AtomicBool,
+}
 
 impl ForwardListener for Progress<'_> {
     fn on_event(&mut self, event: ForwardEvent) {
+        if self.cancel.load(Ordering::Relaxed) {
+            // the network has no way to stop half way: unwind out of it, up to
+            // the thread it runs on (without a panic message)
+            std::panic::resume_unwind(Box::new("cancelled"));
+        }
         if let ForwardEvent::ChunkDone { index, total } = event {
-            (self.0)((index + 1) as f64 / total.max(1) as f64);
+            (self.report)((index + 1) as f64 / total.max(1) as f64);
         }
     }
 }
@@ -84,7 +94,7 @@ fn run<B: BurnBackend>(
     device: B::Device,
     left: &[f32],
     right: &[f32],
-    progress: &(dyn Fn(f64) + Sync),
+    mut progress: Progress<'_>,
 ) -> Result<Vec<Stem>> {
     let opts = if info.id == HTDEMUCS_FT_ID {
         ModelOptions::FineTuned(wanted.to_vec())
@@ -94,7 +104,7 @@ fn run<B: BurnBackend>(
         ModelOptions::FourStem
     };
     let model = Demucs::<B>::from_bytes(opts, bytes, device).map_err(|e| Error::Run(e.to_string()))?;
-    let stems = pollster::block_on(model.separate_with_listener(left, right, SAMPLE_RATE, &mut Progress(progress)))
+    let stems = pollster::block_on(model.separate_with_listener(left, right, SAMPLE_RATE, &mut progress))
         .map_err(|e| Error::Run(e.to_string()))?;
     Ok(stems.into_iter().filter(|s| wanted.contains(&s.id)).map(|s| (s.id.as_str().to_string(), s.left, s.right)).collect())
 }
@@ -128,7 +138,16 @@ pub fn gpu_name() -> std::result::Result<String, String> {
 }
 
 /// Separates the requested stems ("bass", "drums", ...) of stereo 44.1 kHz audio.
-pub fn separate(model: &str, stems: &[&str], device: Device, left: &[f32], right: &[f32], progress: &(dyn Fn(f64) + Sync)) -> Result<Separation> {
+/// Setting `cancel` stops it within a moment with [`Error::Cancelled`].
+pub fn separate(
+    model: &str,
+    stems: &[&str],
+    device: Device,
+    left: &[f32],
+    right: &[f32],
+    report: &(dyn Fn(f64) + Sync),
+    cancel: &AtomicBool,
+) -> Result<Separation> {
     let info = info(model)?;
     let mut wanted = Vec::new();
     for s in stems {
@@ -157,22 +176,25 @@ pub fn separate(model: &str, stems: &[&str], device: Device, left: &[f32], right
                 .spawn_scoped(s, job)
                 .map_err(|e| Error::Run(e.to_string()))?
                 .join()
-                .unwrap_or_else(|_| Err(Error::Run("Demucs crashed".into())))
+                .unwrap_or_else(|_| Err(if cancel.load(Ordering::Relaxed) { Error::Cancelled } else { Error::Run("Demucs crashed".into()) }))
         })
     };
     let gpu = || -> Result<Separation> {
         let (dev, name) = gpu_device().map_err(Error::Run)?;
-        let stems = run::<Wgpu>(info, &wanted, &bytes, dev, left, right, progress)?;
+        let stems = run::<Wgpu>(info, &wanted, &bytes, dev, left, right, Progress { report, cancel })?;
         Ok(Separation { stems, device: name })
     };
     let cpu = || -> Result<Separation> {
-        let stems = run::<NdArray<f32>>(info, &wanted, &bytes, Default::default(), left, right, progress)?;
+        let stems = run::<NdArray<f32>>(info, &wanted, &bytes, Default::default(), left, right, Progress { report, cancel })?;
         Ok(Separation { stems, device: "CPU".into() })
     };
     let mut sep = match device {
         Device::Gpu => on_big_stack(&gpu),
         Device::Cpu => on_big_stack(&cpu),
-        Device::Auto => on_big_stack(&gpu).or_else(|_| on_big_stack(&cpu)),
+        Device::Auto => on_big_stack(&gpu).or_else(|e| match e {
+            Error::Cancelled => Err(e),
+            _ => on_big_stack(&cpu),
+        }),
     }?;
     for (_, l, r) in &mut sep.stems {
         for v in l.iter_mut().chain(r.iter_mut()) {

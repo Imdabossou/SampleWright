@@ -62,10 +62,16 @@ pub fn detect(region: &Region, stems: &Stems) -> Vec<Slice> {
 
 pub fn detect_in(region: &Region, p: &Processed) -> Vec<Slice> {
     let sr = SAMPLE_RATE;
-    let body = p.audio.slice(p.pre, p.pre + p.len);
-    let x = body.mono();
+    let x = p.audio.mono();
     let s = &region.slicing;
-    let found = onset::detect(&x, sr, &onset::Settings { sensitivity: s.sensitivity, min_gap_ms: s.min_gap_ms, decay_db: s.decay_db, max_len_ms: s.max_len_ms });
+    let found = onset::detect_within(
+        &x,
+        sr,
+        &onset::Settings { sensitivity: s.sensitivity, min_gap_ms: s.min_gap_ms, decay_db: s.decay_db, max_len_ms: s.max_len_ms },
+        p.pre,
+        p.pre + p.len,
+    );
+    let time = |frame: usize| region.start + (frame as f64 - p.pre as f64) / sr as f64;
     let drums = region.stems.iter().all(|l| l == "drums");
     found
         .iter()
@@ -77,8 +83,8 @@ pub fn detect_in(region: &Region, p: &Processed) -> Vec<Slice> {
                 pitch::note_pitch(seg, sr).map(|p| p.name())
             };
             Slice {
-                start: region.start + o.start as f64 / sr as f64,
-                end: region.start + o.end as f64 / sr as f64,
+                start: time(o.start),
+                end: time(o.end),
                 label,
                 strength: o.strength,
             }
@@ -134,6 +140,19 @@ mod tests {
         let slices = detect(&r, &stems);
         let labels: Vec<_> = slices.iter().map(|s| s.label.clone().unwrap_or_default()).collect();
         assert_eq!(labels, ["E1", "A1", "D2", "E1"], "{slices:?}");
+        // however the analysis blocks fall, slices start just before their note
+        for shift in 0..8 {
+            let moved = Region { start: 0.25 + shift as f64 * 0.0007, ..r.clone() };
+            let found = detect(&moved, &stems);
+            assert_eq!(found.len(), 4, "{found:?}");
+            for (s, (t, _)) in found.iter().zip(notes) {
+                assert!(s.start > t - 0.03 && s.start < t + 0.003, "note at {t}: {s:?}");
+            }
+        }
+        // a region that starts exactly on a note, as bar snapping gives, keeps it
+        let bar = Region { start: 0.5, end: 1.5, ..r.clone() };
+        let labels: Vec<_> = detect(&bar, &stems).iter().map(|s| s.label.clone().unwrap_or_default()).collect();
+        assert_eq!(labels, ["E1", "A1"]);
         let p = r.process(&stems, &r.stems);
         let shot = render(&r, &p, &slices[1]);
         let len = shot.frames() as f64 / sr as f64;

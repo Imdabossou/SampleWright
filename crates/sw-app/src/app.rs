@@ -2,7 +2,8 @@
 //! to edit the selected region and export.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use sw_audio::filter::{BandKind, Slope};
 use sw_audio::peaks::Peaks;
 use sw_audio::wav::Format;
 use sw_core::grid::Snap;
+use sw_core::export::Written;
 use sw_core::separate::{self, Stage};
 use sw_core::slice::{self, Slice};
 use sw_core::{Kind, Region, Session, Stems};
@@ -18,6 +20,7 @@ use sw_models::demucs::Device;
 use sw_models::download::Asset;
 
 use crate::filter_view::{self, Spectrum};
+use crate::history::History;
 use crate::player::Player;
 use crate::theme;
 use crate::timeline::{LaneState, Timeline, capitalise};
@@ -35,32 +38,57 @@ Enter          make a region from the selection
 P              preview the selected region on loop
 L              loop playback over the selection / region
 Delete         delete the selected region
+Ctrl+D         duplicate the selected region
+Ctrl+Z         undo (Ctrl+Shift+Z or Ctrl+Y: redo)
 Esc            clear the selection, stop the preview
 Ctrl+E         export the selected region
 Ctrl+O         open a song
 Ctrl+scroll    zoom (or pinch), scroll to move along the song
 Double-click   preview a region";
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Prefs {
     recent: Vec<PathBuf>,
     model: String,
     theme: String,
     cpu_only: bool,
+    snap: Snap,
+    volume: f32,
+    /// Scroll along with the playhead.
+    follow: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Prefs {
+        Prefs { recent: Vec::new(), model: String::new(), theme: String::new(), cpu_only: false, snap: Snap::default(), volume: 1.0, follow: true }
+    }
 }
 
 enum JobResult {
     Opened(Box<Session>),
     Loaded(Stems, Vec<Peaks>),
-    Exported(Vec<PathBuf>, PathBuf),
+    /// What was written, where, and what went wrong with some regions.
+    Exported(Written, PathBuf, Vec<String>),
     Downloaded(Option<(PathBuf, String)>),
     Failed(String),
+    Cancelled,
+}
+
+/// The slices and spectrum of a region, being worked out in the background.
+struct Analysis {
+    id: u64,
+    spectrum_key: u64,
+    slices_key: Option<u64>,
+    rx: Receiver<(Option<Spectrum>, Option<Vec<Slice>>)>,
 }
 
 struct Job {
     label: String,
     progress: Arc<Mutex<(f32, String)>>,
     rx: Receiver<JobResult>,
+    /// Set to stop it; `None` if it can't be stopped.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 enum Dialog {
@@ -85,8 +113,10 @@ pub struct App {
     selected: Option<u64>,
     /// (region id, settings hash, cuts)
     slices: Option<(u64, u64, Vec<Slice>)>,
-    /// (region hash, spectrum)
-    spectrum: Option<(u64, Spectrum)>,
+    /// (hash of the region's place and stems, spectrum)
+    spectrum: Option<(u64, Option<Spectrum>)>,
+    analysis: Option<Analysis>,
+    history: History,
     job: Option<Job>,
     dialog: Option<Dialog>,
     prefs: Prefs,
@@ -98,6 +128,8 @@ pub struct App {
     previewing: Option<(u64, Option<usize>)>,
     looping: bool,
     tab: Tab,
+    /// The model picked in the song tab, until it is used.
+    picked_model: Option<String>,
     last_export: Option<PathBuf>,
     gpu: Arc<Mutex<Option<String>>>,
     title: String,
@@ -126,7 +158,7 @@ fn fmt_time(t: f64) -> String {
     format!("{}:{:05.2}", (t.max(0.0) / 60.0) as u64, t.max(0.0) % 60.0)
 }
 
-const AUDIO_EXTS: [&str; 9] = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "aif", "aiff", "opus"];
+const AUDIO_EXTS: [&str; 8] = ["mp3", "flac", "wav", "ogg", "m4a", "aac", "aif", "aiff"];
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> App {
@@ -151,7 +183,10 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        let player = Player::new();
+        let mut player = Player::new();
+        player.set_master(prefs.volume);
+        let mut timeline = Timeline::default();
+        timeline.snap = prefs.snap;
         let mut app = App {
             last_accent: None,
             session: None,
@@ -159,10 +194,12 @@ impl App {
             lanes: Vec::new(),
             status: player.error.clone().map(|e| format!("No audio output: {e}")).unwrap_or_default(),
             player,
-            timeline: Timeline::default(),
+            timeline,
             selected: None,
             slices: None,
             spectrum: None,
+            analysis: None,
+            history: History::default(),
             job: None,
             dialog: None,
             prefs,
@@ -171,6 +208,7 @@ impl App {
             previewing: None,
             looping: false,
             tab: Tab::Region,
+            picked_model: None,
             last_export: None,
             gpu,
             title: String::new(),
@@ -204,10 +242,12 @@ impl App {
             && let Err(e) = s.save()
         {
             self.status = format!("Could not save the session: {e}");
+            self.dirty = Some(Instant::now()); // try again
         }
     }
 
-    fn spawn<F>(&mut self, ctx: &egui::Context, label: impl Into<String>, work: F)
+    /// Runs `work` in the background. With `cancel`, the status bar offers to stop it.
+    fn spawn<F>(&mut self, ctx: &egui::Context, label: impl Into<String>, cancel: Option<Arc<AtomicBool>>, work: F)
     where
         F: FnOnce(&(dyn Fn(f32, String) + Sync)) -> JobResult + Send + 'static,
     {
@@ -225,7 +265,7 @@ impl App {
             let _ = tx.send(r);
             c.request_repaint();
         });
-        self.job = Some(Job { label: label.into(), progress, rx });
+        self.job = Some(Job { label: label.into(), progress, rx, cancel });
     }
 
     // ------------------------------------------------------------ opening
@@ -239,11 +279,12 @@ impl App {
     /// Opens a song: straight away if it was separated before, else asks which model to use.
     fn open_song(&mut self, ctx: &egui::Context, song: &Path) {
         if self.job.is_some() {
+            self.message("Open song", "Please wait for the current job to finish, or cancel it, before opening another song.");
             return;
         }
         let known = sw_core::session_dir_for(song).ok().and_then(|d| Session::load(&d).ok());
         match known {
-            Some(s) if s.stems.iter().all(|st| s.stem_path(st).is_file()) => {
+            Some(s) if !s.stems.is_empty() && s.stems.iter().all(|st| s.stem_path(st).is_file()) => {
                 let model = s.model.clone();
                 self.run_separation(ctx, song.to_path_buf(), model);
             }
@@ -253,7 +294,7 @@ impl App {
     }
 
     fn run_separation(&mut self, ctx: &egui::Context, song: PathBuf, model: String) {
-        let missing = separate::missing_models(&model);
+        let missing = separate::missing_models_for(&song, &model);
         if !missing.is_empty() {
             self.dialog = Some(Dialog::Models { assets: missing, then: Some((song, model)) });
             return;
@@ -261,18 +302,32 @@ impl App {
         self.save_now();
         let device = if self.prefs.cpu_only { Device::Cpu } else { Device::Auto };
         let name = song.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        self.spawn(ctx, format!("Opening {name}"), move |report| {
-            let r = separate::open(&song, &model, device, &|st: Stage| report(st.fraction() as f32, st.label()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.spawn(ctx, format!("Opening {name}"), Some(cancel.clone()), move |report| {
+            let r = separate::open(&song, &model, device, &|st: Stage| report(st.fraction() as f32, st.label()), &cancel);
             match r {
                 Ok(s) => JobResult::Opened(Box::new(s)),
+                Err(sw_core::Error::Model(sw_models::Error::Cancelled)) => JobResult::Cancelled,
                 Err(e) => JobResult::Failed(format!("Could not open {}:\n{e}", song.display())),
             }
         });
     }
 
-    fn opened(&mut self, ctx: &egui::Context, s: Session) {
-        self.player.stop();
+    fn opened(&mut self, ctx: &egui::Context, mut s: Session) {
+        self.player.load(Vec::new());
         self.previewing = None;
+        self.preview_due = None;
+        match &self.session {
+            // the same song with other stems: what was edited meanwhile stays
+            Some(now) if now.dir == s.dir => {
+                s = Session { title: now.title.clone(), grid: now.grid.clone(), tracked: now.tracked.clone(), regions: now.regions.clone(), export: now.export.clone(), ..s };
+                self.dirty = Some(Instant::now());
+            }
+            _ => {
+                self.save_now();
+                self.history.reset(&s.regions);
+            }
+        }
         self.prefs.recent.retain(|p| p != &s.source);
         self.prefs.recent.insert(0, s.source.clone());
         self.prefs.recent.truncate(10);
@@ -281,13 +336,17 @@ impl App {
             self.selected = s.regions.first().map(|r| r.id);
             self.timeline.reset(s.duration);
         }
+        // its lanes may not exist any more
+        self.timeline.selection = None;
+        self.picked_model = None;
         self.slices = None;
         self.spectrum = None;
+        self.analysis = None;
         self.stems = None;
         self.timeline.peaks.clear();
         let s2 = s.clone();
         self.session = Some(s);
-        self.spawn(ctx, "Loading stems", move |report| {
+        self.spawn(ctx, "Loading stems", None, move |report| {
             report(0.2, "Loading stems".into());
             match s2.load_audio() {
                 Ok(stems) => {
@@ -302,7 +361,11 @@ impl App {
 
     fn poll_job(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.job else { return };
-        let Ok(result) = job.rx.try_recv() else { return };
+        let result = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => JobResult::Failed(format!("{}: stopped unexpectedly.", job.label)),
+        };
         self.job = None;
         match result {
             JobResult::Opened(s) => {
@@ -319,10 +382,22 @@ impl App {
                 self.timeline.peaks = peaks;
                 self.stems = Some(stems);
             }
-            JobResult::Exported(files, dir) => {
-                self.status = format!("Exported {} file{} to {}", files.len(), if files.len() == 1 { "" } else { "s" }, dir.display());
-                self.last_export = Some(dir);
+            JobResult::Exported(written, dir, problems) => {
+                let n = written.files.len();
+                self.status = match (n, written.clipped) {
+                    (0, _) if problems.is_empty() => "Nothing to export: no notes or hits found. Try a higher sensitivity.".into(),
+                    (0, _) => "Nothing exported".into(),
+                    (_, 0) => format!("Exported {n} file{} to {}", if n == 1 { "" } else { "s" }, dir.display()),
+                    (_, c) => format!("Exported {n} file{}, but {c} clip{}: lower the gain, turn on Normalise, or use 32-bit float", if n == 1 { "" } else { "s" }, if c == 1 { "s" } else { "" }),
+                };
+                if n > 0 {
+                    self.last_export = Some(dir);
+                }
+                if !problems.is_empty() {
+                    self.message("Not everything was exported", problems.join("\n\n"));
+                }
             }
+            JobResult::Cancelled => self.status = "Cancelled".into(),
             JobResult::Downloaded(then) => {
                 self.status = "Models downloaded".into();
                 if let Some((song, model)) = then {
@@ -334,15 +409,19 @@ impl App {
     }
 
     fn download(&mut self, ctx: &egui::Context, assets: Vec<&'static Asset>, then: Option<(PathBuf, String)>) {
-        self.spawn(ctx, "Downloading models", move |report| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.spawn(ctx, "Downloading models", Some(cancel.clone()), move |report| {
             let total: u64 = assets.iter().map(|a| a.size).sum();
             let mut before = 0u64;
             for a in &assets {
                 let r = sw_models::download::download(a, &mut |done, _| {
                     report((before + done) as f32 / total.max(1) as f32, format!("Downloading {} ({:.0} MB)", a.what, a.size as f64 / 1e6));
+                    !cancel.load(Ordering::Relaxed)
                 });
-                if let Err(e) = r {
-                    return JobResult::Failed(e.to_string());
+                match r {
+                    Ok(_) => {}
+                    Err(sw_models::Error::Cancelled) => return JobResult::Cancelled,
+                    Err(e) => return JobResult::Failed(e.to_string()),
                 }
                 before += a.size;
             }
@@ -386,19 +465,46 @@ impl App {
         self.changed();
     }
 
+    /// Puts a copy of the selected region on top of it, to export it another way.
+    fn duplicate_region(&mut self) {
+        let Some(mut r) = self.region().cloned() else { return };
+        let Some(s) = &mut self.session else { return };
+        r.id = s.next_region_id();
+        self.selected = Some(r.id);
+        s.regions.push(r);
+        self.changed();
+    }
+
+    fn undo(&mut self, redo: bool) {
+        let Some(s) = &mut self.session else { return };
+        let done = if redo { self.history.redo(&mut s.regions) } else { self.history.undo(&mut s.regions) };
+        if !done {
+            return;
+        }
+        let gone = |id: u64| !s.regions.iter().any(|r| r.id == id);
+        if self.selected.is_some_and(gone) {
+            self.selected = None;
+        }
+        if self.previewing.is_some_and(|p| gone(p.0)) {
+            self.stop_preview();
+        }
+        self.changed();
+    }
+
     fn preview(&mut self, id: u64, slice_index: Option<usize>) {
         let (Some(s), Some(stems)) = (&self.session, &self.stems) else { return };
         let Some(r) = s.regions.iter().find(|r| r.id == id) else { return };
-        let (audio, start) = match slice_index {
+        let (r, stems) = (r.clone(), stems.clone());
+        let target = Some((id, slice_index));
+        let restart = self.previewing != target;
+        match slice_index {
             Some(i) => {
-                let Some(cut) = self.slices.as_ref().filter(|c| c.0 == id).and_then(|c| c.2.get(i)) else { return };
-                let p = r.process(stems, &r.stems);
-                (slice::render(r, &p, cut), cut.start)
+                let Some(cut) = self.slices.as_ref().filter(|c| c.0 == id).and_then(|c| c.2.get(i)).cloned() else { return };
+                self.player.preview(cut.start, false, restart, move || slice::render(&r, &r.process(&stems, &r.stems), &cut));
             }
-            None => (r.render(stems, &r.stems), r.start),
-        };
-        self.player.preview(audio, start);
-        self.previewing = Some((id, slice_index));
+            None => self.player.preview(r.start, r.kind == Kind::Loop, restart, move || r.render(&stems, &r.stems)),
+        }
+        self.previewing = target;
     }
 
     fn stop_preview(&mut self) {
@@ -414,17 +520,19 @@ impl App {
         }
         let (s, stems) = (s.clone(), stems.clone());
         let dir = s.export_dir();
-        self.spawn(ctx, "Exporting", move |report| {
+        self.spawn(ctx, "Exporting", None, move |report| {
             let regions: Vec<&Region> = s.regions.iter().filter(|r| ids.contains(&r.id)).collect();
-            let mut files = Vec::new();
+            let (mut written, mut problems) = (Written::default(), Vec::new());
             for (k, r) in regions.iter().enumerate() {
                 report(k as f32 / regions.len().max(1) as f32, format!("Exporting {}", r.name));
                 match s.export_region(&stems, r, &dir) {
-                    Ok(f) => files.extend(f),
-                    Err(e) => return JobResult::Failed(format!("Export failed: {e}")),
+                    Ok(w) => written.add(w),
+                    // no use in trying the rest on a full or missing disk
+                    Err(sw_core::Error::Audio(e)) => return JobResult::Failed(format!("Export failed: {e}")),
+                    Err(e) => problems.push(e.to_string()),
                 }
             }
-            JobResult::Exported(files, dir)
+            JobResult::Exported(written, dir, problems)
         });
     }
 
@@ -435,10 +543,10 @@ impl App {
         }
         let (s, stems) = (s.clone(), stems.clone());
         let dir = s.export_dir();
-        self.spawn(ctx, "Exporting stems", move |report| {
+        self.spawn(ctx, "Exporting stems", None, move |report| {
             report(0.1, "Writing stems".into());
             match s.export_stems(&stems, &s.stems, &dir) {
-                Ok(f) => JobResult::Exported(f, dir),
+                Ok(w) => JobResult::Exported(w, dir, Vec::new()),
                 Err(e) => JobResult::Failed(format!("Export failed: {e}")),
             }
         });
@@ -490,6 +598,15 @@ impl App {
         }
         if self.session.is_none() {
             return;
+        }
+        // the one with Shift first: Ctrl+Z also matches it
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) || cmd(Key::Y) {
+            self.undo(true);
+        } else if cmd(Key::Z) {
+            self.undo(false);
+        }
+        if cmd(Key::D) {
+            self.duplicate_region();
         }
         if pressed(Key::Space) {
             self.toggle_play();
@@ -569,6 +686,23 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            ui.menu_button("Edit", |ui| {
+                let open = self.session.is_some();
+                if ui.add_enabled(open && self.history.can_undo(), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() {
+                    self.undo(false);
+                }
+                if ui.add_enabled(open && self.history.can_redo(), egui::Button::new("Redo").shortcut_text("Ctrl+Shift+Z")).clicked() {
+                    self.undo(true);
+                }
+                ui.separator();
+                let picked = open && self.selected.is_some();
+                if ui.add_enabled(picked, egui::Button::new("Duplicate Region").shortcut_text("Ctrl+D")).clicked() {
+                    self.duplicate_region();
+                }
+                if ui.add_enabled(picked, egui::Button::new("Delete Region").shortcut_text("Delete")).clicked() {
+                    self.delete_region();
+                }
+            });
             ui.menu_button("View", |ui| {
                 let dur = self.session.as_ref().map_or(0.0, |s| s.duration);
                 if ui.button("Zoom In").clicked() {
@@ -580,6 +714,7 @@ impl App {
                 if ui.button("Whole Song").clicked() {
                     self.timeline.reset(dur);
                 }
+                ui.checkbox(&mut self.prefs.follow, "Follow the Playhead");
                 ui.separator();
                 ui.label("Theme");
                 let mut pref = ctx.options(|o| o.theme_preference);
@@ -664,11 +799,8 @@ impl App {
                 self.add_region();
             }
             ui.separator();
-            let mut vol = 1.0f32;
-            ui.memory(|m| vol = m.data.get_temp(egui::Id::new("master")).unwrap_or(1.0));
-            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.5).show_value(false).text("Volume")).changed() {
-                ui.memory_mut(|m| m.data.insert_temp(egui::Id::new("master"), vol));
-                self.player.set_master(vol);
+            if ui.add(egui::Slider::new(&mut self.prefs.volume, 0.0..=1.5).show_value(false).text("Volume")).changed() {
+                self.player.set_master(self.prefs.volume);
             }
             if let Some(s) = &self.session {
                 ui.separator();
@@ -689,6 +821,12 @@ impl App {
                 let (f, text) = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
                 ui.spinner();
                 ui.add(egui::ProgressBar::new(f).desired_width(220.0).show_percentage());
+                if let Some(cancel) = &job.cancel {
+                    let stopping = cancel.load(Ordering::Relaxed);
+                    if ui.add_enabled(!stopping, egui::Button::new("Cancel").small()).clicked() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
                 ui.label(if text.is_empty() { job.label.clone() } else { text });
             } else {
                 ui.label(&self.status);
@@ -737,6 +875,7 @@ impl App {
         let lanes = s.lanes();
         let duration = s.duration;
         let position = self.region().map(|r| s.position_label(r));
+        let gone = self.region().map(|r| s.missing_stems(r)).unwrap_or_default();
         let mut changed = false;
         let mut want_preview = false;
         let mut want_export = false;
@@ -768,7 +907,8 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("Stems");
-            for l in &lanes {
+            // a stem from another model stays listed, so it can be unticked
+            for l in lanes.iter().chain(&gone) {
                 let mut on = r.stems.contains(l);
                 let label = if l == sw_core::MIX { "Mix".to_string() } else { capitalise(l) };
                 if ui.checkbox(&mut on, RichText::new(label).color(theme::stem_color(l))).changed() {
@@ -782,6 +922,9 @@ impl App {
                 }
             }
         });
+        if !gone.is_empty() {
+            ui.label(RichText::new(format!("Not in these stems: {}. Untick it, or switch back to the model that has it (Song and export).", gone.join(", "))).color(ui.visuals().warn_fg_color));
+        }
         ui.horizontal(|ui| {
             ui.label("From");
             changed |= ui.add(egui::DragValue::new(&mut r.start).speed(0.01).range(0.0..=r.end - 0.01).suffix(" s").max_decimals(3)).changed();
@@ -809,7 +952,7 @@ impl App {
 
         let c = &mut r.chain;
         egui::CollapsingHeader::new(RichText::new("Filters").strong()).default_open(true).show(ui, |ui| {
-            if filter_view::ui(ui, &mut c.filters, spectrum.as_ref().map(|s| &s.1), sw_core::SAMPLE_RATE) {
+            if filter_view::ui(ui, &mut c.filters, spectrum.as_ref().and_then(|s| s.1.as_ref()), sw_core::SAMPLE_RATE) {
                 changed = true;
             }
             ui.label(RichText::new("Drag the handles; scroll over a band handle to make it wider or narrower.").weak().small());
@@ -981,24 +1124,34 @@ impl App {
             ui.label(format!("{} ({})", s.model, if s.device.is_empty() { "?" } else { &s.device }));
             ui.end_row();
         });
+        let mut steady = s.is_steady();
+        let even = ui
+            .add_enabled(steady || s.grid.steady().is_some(), egui::Checkbox::new(&mut steady, "Even out the beats"))
+            .on_hover_text("For songs that keep one tempo: puts the bar lines exactly evenly, so loops are exactly as long as their bars. Regions on bar lines move with them.")
+            .on_disabled_hover_text("The tempo of this song moves, so its beats stay as they were found.");
+        if even.changed() {
+            self.history.settle(&s.regions);
+            s.set_steady(steady);
+            self.history.reset(&s.regions);
+            changed = true;
+        }
         ui.add_space(6.0);
         ui.label(RichText::new("Separation").strong());
-        let mut model = s.model.clone();
+        let mut model = self.picked_model.clone().unwrap_or_else(|| s.model.clone());
         let done = s.separated_models();
         for (m, label, what) in MODELS {
             let tick = if done.iter().any(|d| d == m) { "  ✔" } else { "" };
             ui.radio_value(&mut model, m.to_string(), format!("{label}{tick}")).on_hover_text(what);
         }
         let mut separate_with = None;
-        if model != s.model {
-            let verb = if done.contains(&model) { "Switch to these stems" } else { "Separate with this model" };
-            if ui.add_enabled(job_free, egui::Button::new(verb)).clicked() {
-                separate_with = Some((s.source.clone(), model.clone()));
-            }
-            if !s.source.is_file() {
-                ui.label(RichText::new("The song file has moved, so it can't be separated again.").weak());
-            }
+        let other = model != s.model;
+        let moved = other && !s.source.is_file();
+        let verb = if !other || done.contains(&model) { "Switch to these stems" } else { "Separate with this model" };
+        let hint = if moved { "The song file has moved. Open it from its new place first." } else { "Pick another model above" };
+        if ui.add_enabled(job_free && other && !moved, egui::Button::new(verb)).on_disabled_hover_text(hint).clicked() {
+            separate_with = Some((s.source.clone(), model.clone()));
         }
+        self.picked_model = other.then_some(model);
         ui.add_space(6.0);
         ui.label(RichText::new("Export").strong());
         let e = &mut s.export;
@@ -1028,7 +1181,8 @@ impl App {
         let dir = s.export_dir();
         ui.horizontal(|ui| {
             ui.label("Folder");
-            ui.label(RichText::new(dir.display().to_string()).monospace().small());
+            // cut short, or a long path would push the whole panel wider
+            ui.add(egui::Label::new(RichText::new(dir.display().to_string()).monospace().small()).truncate());
         });
         ui.horizontal(|ui| {
             if ui.button("Choose…").clicked()
@@ -1074,25 +1228,57 @@ impl App {
     }
 
     /// Keeps the slice list and the spectrum of the selected region current.
-    fn refresh_analysis(&mut self) {
+    fn refresh_analysis(&mut self, ctx: &egui::Context) {
+        if let Some(a) = &self.analysis {
+            let (spectrum, cuts) = match a.rx.try_recv() {
+                Ok(done) => done,
+                Err(TryRecvError::Empty) => return,
+                // it crashed: show nothing rather than trying for ever
+                Err(TryRecvError::Disconnected) => (None, Some(Vec::new())),
+            };
+            if spectrum.is_some() || self.spectrum.as_ref().is_none_or(|s| s.0 != a.spectrum_key) {
+                self.spectrum = Some((a.spectrum_key, spectrum));
+            }
+            if let (Some(key), Some(cuts)) = (a.slices_key, cuts) {
+                self.slices = Some((a.id, key, cuts));
+            }
+            self.analysis = None;
+        }
         let (Some(s), Some(stems), Some(id)) = (&self.session, &self.stems, self.selected) else { return };
         let Some(r) = s.regions.iter().find(|r| r.id == id) else { return };
-        let dragging = self.timeline.dragging();
-        let key = hash_of(&(r.start, r.end, &r.stems, &r.chain.filters, &r.chain.gate, r.chain.gain_db));
-        if !dragging && self.spectrum.as_ref().is_none_or(|sp| sp.0 != key) {
-            // the unprocessed input, so the curve shows what the filters will cut
-            let raw = Region::new(0, r.start, r.end, r.stems.clone());
-            let x = raw.process(stems, &r.stems);
-            let body = x.audio.slice(x.pre, x.pre + x.len).mono();
-            self.spectrum = Some((key, (sw_audio::spectrum::average_db(&body, 120), sw_core::SAMPLE_RATE)));
+        if self.timeline.dragging() {
+            return;
         }
-        if r.kind == Kind::Slices {
-            let key = hash_of(&(r.start, r.end, &r.stems, &r.chain.filters, &r.chain.gate, r.chain.gain_db, &r.slicing));
-            if !dragging && self.slices.as_ref().is_none_or(|c| c.0 != id || c.1 != key) {
-                let cuts = slice::detect(r, stems);
-                self.slices = Some((id, key, cuts));
+        let spectrum_key = hash_of(&(r.start, r.end, &r.stems));
+        let want_spectrum = self.spectrum.as_ref().is_none_or(|sp| sp.0 != spectrum_key);
+        let slices_key = (r.kind == Kind::Slices)
+            .then(|| hash_of(&(r.start, r.end, &r.stems, &r.chain.filters, &r.chain.gate, r.chain.gain_db, &r.slicing)))
+            .filter(|&key| self.slices.as_ref().is_none_or(|c| c.0 != id || c.1 != key));
+        if !want_spectrum && slices_key.is_none() {
+            return;
+        }
+        let (r, stems, ctx) = (r.clone(), stems.clone(), ctx.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            // when it ends, however it ends, the window has to look
+            struct Wake(egui::Context);
+            impl Drop for Wake {
+                fn drop(&mut self) {
+                    self.0.request_repaint();
+                }
             }
-        }
+            let _wake = Wake(ctx);
+            let tx = tx;
+            let spectrum = want_spectrum.then(|| {
+                // the unprocessed input, so the curve shows what the filters will cut
+                let raw = Region::new(0, r.start, r.end, r.stems.clone());
+                let x = raw.process(&stems, &r.stems);
+                let body = x.audio.slice(x.pre, x.pre + x.len).mono();
+                (sw_audio::spectrum::average_db(&body, 120), sw_core::SAMPLE_RATE)
+            });
+            let _ = tx.send((spectrum, slices_key.is_some().then(|| slice::detect(&r, &stems))));
+        });
+        self.analysis = Some(Analysis { id, spectrum_key, slices_key, rx });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1202,7 +1388,7 @@ impl eframe::App for App {
         }
         self.update_gains();
         self.update_loop();
-        self.refresh_analysis();
+        self.refresh_analysis(&ctx);
         if let Some(due) = self.preview_due
             && Instant::now() >= due
         {
@@ -1218,10 +1404,15 @@ impl eframe::App for App {
         let dur = self.session.as_ref().map_or(0.0, |s| s.duration);
         let playhead = self.player.position();
         if playing {
-            self.timeline.follow(playhead, dur);
+            if self.prefs.follow && !self.timeline.dragging() {
+                self.timeline.follow(playhead, dur);
+            }
             ctx.request_repaint();
-        } else if self.job.is_some() || self.preview_due.is_some() || self.dirty.is_some() || !self.player.ready() {
+        } else if self.job.is_some() || self.preview_due.is_some() || self.dirty.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.player.busy() {
+            ctx.request_repaint_after(Duration::from_millis(20));
         }
         let title = match &self.session {
             Some(s) => format!("SampleWright - {}", s.title),
@@ -1287,9 +1478,17 @@ impl eframe::App for App {
             }
         });
         self.dialogs(&ctx);
+        // an edit is finished once the mouse is up and no text field has the cursor
+        if let Some(s) = &self.session
+            && !ctx.input(|i| i.pointer.any_down())
+            && !ctx.egui_wants_keyboard_input()
+        {
+            self.history.settle(&s.regions);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.prefs.snap = self.timeline.snap;
         eframe::set_value(storage, "prefs", &self.prefs);
         self.save_now();
     }

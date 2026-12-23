@@ -82,9 +82,9 @@ pub fn install_dir() -> Result<PathBuf> {
 }
 
 /// Downloads one asset into the per-user model directory, reporting
-/// `(bytes so far, total)`. The file only appears once it is complete and
-/// its checksum matches.
-pub fn download(a: &Asset, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf> {
+/// `(bytes so far, total)`; it stops if that returns false. The file only
+/// appears once it is complete and its checksum matches.
+pub fn download(a: &Asset, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf> {
     let dest = install_dir()?.join(a.file);
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Error::Download(format!("{}: {e}", dir.display())))?;
@@ -92,7 +92,9 @@ pub fn download(a: &Asset, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf
     let part = dest.with_extension("part");
     let url = url(a);
     let fail = |m: String| Error::Download(format!("{url}: {m}"));
-    let resp = ureq::get(&url).call().map_err(|e| fail(e.to_string()))?;
+    let wait = Some(std::time::Duration::from_secs(30));
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(wait).timeout_recv_response(wait).build().into();
+    let resp = agent.get(&url).call().map_err(|e| fail(e.to_string()))?;
     let mut body = resp.into_body();
     let mut reader = body.as_reader();
     let mut file = std::fs::File::create(&part).map_err(|e| fail(e.to_string()))?;
@@ -110,7 +112,11 @@ pub fn download(a: &Asset, progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf
         if done > a.size {
             break;
         }
-        progress(done, a.size);
+        if !progress(done, a.size) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(Error::Cancelled);
+        }
     }
     drop(file);
     let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();

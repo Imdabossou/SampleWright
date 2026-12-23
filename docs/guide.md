@@ -10,7 +10,9 @@
    - **4 stems, fast**
 
    It also finds every beat and bar line with
-   [Beat This!](https://github.com/CPJKU/beat_this). Each song is separated
+   [Beat This!](https://github.com/CPJKU/beat_this). If the song keeps one tempo,
+   the bar lines are evened out to exactly that tempo, so a loop is as long as its
+   bars should be (*Even out the beats*, in the Song tab). Each song is separated
    once: the stems are kept, so it opens instantly next time.
 2. **Select** a stretch on one or more stem lanes. The selection snaps to bars
    or beats, so a 4-bar loop really is 4 bars long. Press Enter to make it a region.
@@ -29,7 +31,9 @@
 
 Files are named so your DAW's browser explains them:
 `Funkorama_bass groove_100bpm_bars13-16.wav`. You can export WAV at 16-bit,
-24-bit or 32-bit float, at 44.1 or 48 kHz, in stereo or mono. Multi-stem regions
+24-bit or 32-bit float, at 44.1 or 48 kHz, in stereo or mono. If a sample is too loud
+for its format, the status bar says so. Two regions with the same name in the same place
+get separate files (`..._2.wav`). Multi-stem regions
 can be one mixed file or one file per stem. **Export full stems** writes every
 stem at full length for remixing.
 
@@ -44,7 +48,7 @@ are found and reused.
 
 **GPU:** separation runs on any GPU with Vulkan (Linux, Windows), Metal (macOS)
 or DX12. Expect about a minute for a 3 to 4 minute song on a mid-range card; the first
-run is a little slower while the GPU kernels are tuned. Without a usable GPU it
+run is a little slower while the GPU kernels are tuned. *Cancel* in the status bar stops it. Without a usable GPU it
 runs on the CPU, which is several times slower. To force the CPU, use Tools > Separate on the CPU.
 
 ## Controls
@@ -61,6 +65,8 @@ runs on the CPU, which is several times slower. To force the CPU, use Tools > Se
 | M / S buttons | mute / solo a lane while you listen |
 | Ctrl + scroll, or pinch | zoom; scroll moves along the song |
 | Ctrl+E | export the selected region |
+| Ctrl+D | duplicate the region, for example to export it both as a loop and as slices |
+| Ctrl+Z / Ctrl+Shift+Z | undo / redo region edits |
 
 **Tips for clean samples**
 

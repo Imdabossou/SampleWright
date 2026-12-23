@@ -24,6 +24,8 @@ pub enum Error {
     Run(String),
     #[error("model download failed: {0}")]
     Download(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -46,9 +46,11 @@ pub fn encode(audio: &Audio, format: Format) -> Vec<u8> {
     // WAVE_FORMAT_IEEE_FLOAT needs the extended fmt chunk size (18) and a fact chunk
     let fmt_len: u32 = if float { 18 } else { 16 };
     let fact_len: u32 = if float { 12 } else { 0 };
+    // chunks are padded to an even length (24-bit mono can be odd)
+    let pad = data_len % 2;
     let mut w = Vec::with_capacity(44 + data_len + 16);
     w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&(4 + 8 + fmt_len + fact_len + 8 + data_len as u32).to_le_bytes());
+    w.extend_from_slice(&(4 + 8 + fmt_len + fact_len + 8 + (data_len + pad) as u32).to_le_bytes());
     w.extend_from_slice(b"WAVEfmt ");
     w.extend_from_slice(&fmt_len.to_le_bytes());
     w.extend_from_slice(&(if float { 3u16 } else { 1u16 }).to_le_bytes());
@@ -90,6 +92,7 @@ pub fn encode(audio: &Audio, format: Format) -> Vec<u8> {
             }
         }
     }
+    w.resize(w.len() + pad, 0);
     w
 }
 
@@ -106,4 +109,19 @@ pub fn write(path: &Path, audio: &Audio, format: Format) -> Result<()> {
     drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_data_is_padded_and_the_riff_size_matches() {
+        for frames in [3, 4] {
+            let w = encode(&Audio::new(44_100, vec![vec![0.5; frames]]), Format::Pcm24);
+            assert_eq!(w.len() % 2, 0);
+            assert_eq!(u32::from_le_bytes([w[4], w[5], w[6], w[7]]) as usize, w.len() - 8);
+            assert_eq!(u32::from_le_bytes([w[40], w[41], w[42], w[43]]) as usize, frames * 3);
+        }
+    }
 }

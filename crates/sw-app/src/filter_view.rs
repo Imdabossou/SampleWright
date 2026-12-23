@@ -109,8 +109,9 @@ pub fn ui(ui: &mut Ui, f: &mut Filters, spectrum: Option<&Spectrum>, sr: u32) ->
     let hover = resp.hover_pos();
     let nearest = |p: Pos2| handles.iter().map(|(h, at)| (*h, at.distance(p))).filter(|(_, d)| *d < 14.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|h| h.0);
     if resp.drag_started()
-        && let Some(p) = resp.interact_pointer_pos()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin())
     {
+        // where the button went down: a quick drag has already left the handle
         grabbed = nearest(p);
     }
     let mut changed = false;
@@ -133,7 +134,8 @@ pub fn ui(ui: &mut Ui, f: &mut Filters, spectrum: Option<&Spectrum>, sr: u32) ->
     if let Some(p) = hover
         && let Some(Handle::Band(i)) = nearest(p)
     {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        // taken, so the panel does not scroll away at the same time
+        let scroll = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
         if scroll != 0.0 {
             f.bands[i].q = (f.bands[i].q * (1.0 + scroll * 0.005)).clamp(0.2, 30.0);
             changed = true;

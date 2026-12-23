@@ -63,6 +63,10 @@ pub struct Session {
     pub device: String,
     pub duration: f64,
     pub grid: Grid,
+    /// The grid as the beat tracker found it, kept while `grid` is the evened
+    /// out one of a song with a steady tempo.
+    #[serde(default)]
+    pub tracked: Option<Grid>,
     pub regions: Vec<Region>,
     #[serde(default)]
     pub export: export::Settings,
@@ -113,6 +117,33 @@ impl Session {
             map.insert(k, v);
         }
         Ok(Stems(map))
+    }
+
+    /// True if the grid in use is the evened out one.
+    pub fn is_steady(&self) -> bool {
+        self.tracked.is_some()
+    }
+
+    /// Switches between the grid as tracked and one with a constant tempo (if
+    /// the song has one). Regions on grid lines move along with their lines.
+    pub fn set_steady(&mut self, on: bool) {
+        let new = match (on, &self.tracked) {
+            (true, None) => self.grid.steady(),
+            (false, Some(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let Some(new) = new else { return };
+        let old = std::mem::replace(&mut self.grid, new);
+        for r in &mut self.regions {
+            r.start = old.carry(r.start, &self.grid).clamp(0.0, self.duration);
+            r.end = old.carry(r.end, &self.grid).clamp(0.0, self.duration);
+        }
+        self.tracked = on.then_some(old);
+    }
+
+    /// The region's stems that the current model did not separate.
+    pub fn missing_stems(&self, r: &Region) -> Vec<String> {
+        r.stems.iter().filter(|s| *s != MIX && !self.stems.contains(s)).cloned().collect()
     }
 
     /// A new region id.
@@ -171,8 +202,22 @@ pub fn title_of(path: &Path) -> String {
             t = &t[..i];
         }
     }
-    let t = t.trim().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', '-', '_', ' ']).trim();
+    let t = without_track_number(t.trim()).trim();
     if t.is_empty() { stem } else { t.to_string() }
+}
+
+/// Strips a leading track number ("01 - ", "3. ", "07 "), but not a number that
+/// belongs to the title ("99 Problems", "50 Cent - ...", "1-800").
+fn without_track_number(t: &str) -> &str {
+    let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if !(1..=3).contains(&digits) {
+        return t;
+    }
+    let rest = &t[digits..];
+    let name = rest.trim_start_matches(['.', '-', '_', ' ']);
+    let separated = rest.trim_start().starts_with(['.', '-', '_']) && !(digits == 1 && name.starts_with(|c: char| c.is_ascii_digit()));
+    let padded = t.starts_with('0') && rest.starts_with(' ');
+    if (separated || padded) && !name.is_empty() { name } else { t }
 }
 
 #[cfg(test)]
@@ -184,5 +229,11 @@ mod tests {
         assert_eq!(title_of(Path::new("/x/01 - Kevin MacLeod - Funkorama (Official).mp3")), "Kevin MacLeod - Funkorama");
         assert_eq!(title_of(Path::new("song [live].flac")), "song");
         assert_eq!(title_of(Path::new("1979.mp3")), "1979");
+        assert_eq!(title_of(Path::new("99 Problems.mp3")), "99 Problems");
+        assert_eq!(title_of(Path::new("50 Cent - In Da Club.mp3")), "50 Cent - In Da Club");
+        assert_eq!(title_of(Path::new("1-800-273-8255.mp3")), "1-800-273-8255");
+        assert_eq!(title_of(Path::new("07 Song.mp3")), "Song");
+        assert_eq!(title_of(Path::new("3. Song.mp3")), "Song");
+        assert_eq!(title_of(Path::new("12_song.mp3")), "song");
     }
 }
