@@ -12,3 +12,10 @@ Demucs source separation on burn. See `demucs-rs/VENDORED_FROM`.
 - Its model download (a third-party Hugging Face mirror) is not used:
   SampleWright downloads weights converted from Meta's official checkpoints
   (docs/MODELS.md).
+
+## burn-candle-stub (ours)
+
+An empty crate that takes the place of `burn-candle`, an optional backend that
+SampleWright never builds. It kept `candle-core` and an outdated `zip` with
+security advisories in `Cargo.lock`. Give it burn's version when burn is
+updated; drop it once burn no longer lists the backend.

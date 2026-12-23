@@ -46,6 +46,22 @@ pub struct Written {
     /// How many of them were louder than their format can hold, so their peaks
     /// are cut off.
     pub clipped: usize,
+    /// Slices of an earlier export of the same region that this one no longer
+    /// has, moved to the folder `old` beside the new ones.
+    pub moved: usize,
+}
+
+/// Where slices left over from an earlier export go.
+const OLD: &str = "old";
+
+/// True for the names slices of `who` get: `who_07.wav`, `who_07_E1.wav`, `who_07_kick.wav`.
+fn is_slice_name(name: &str, who: &str) -> bool {
+    let Some(rest) = name.strip_prefix(who).and_then(|r| r.strip_prefix('_')).and_then(|r| r.strip_suffix(".wav")) else { return false };
+    let (number, label) = rest.split_once('_').map_or((rest, None), |(n, l)| (n, Some(l)));
+    let note = |l: &str| {
+        l.strip_prefix(|c: char| ('A'..='G').contains(&c)).is_some_and(|o| o.strip_prefix('#').unwrap_or(o).parse::<i8>().is_ok())
+    };
+    number.len() >= 2 && number.bytes().all(|b| b.is_ascii_digit()) && label.is_none_or(|l| slice::DRUMS.contains(&l) || note(l))
 }
 
 impl Written {
@@ -61,6 +77,24 @@ impl Written {
     pub fn add(&mut self, other: Written) {
         self.files.extend(other.files);
         self.clipped += other.clipped;
+        self.moved += other.moved;
+    }
+
+    /// Moves slices of `who` in `dir` that were not written just now out of the
+    /// way. Moved, not deleted: a project in a DAW may still use them. Files
+    /// with any other name are left alone.
+    fn tidy(&mut self, dir: &Path, who: &str) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let (path, name) = (e.path(), e.file_name());
+            if self.files.contains(&path) || !path.is_file() || !name.to_str().is_some_and(|n| is_slice_name(n, who)) {
+                continue;
+            }
+            // one that can't be moved (open in another program) stays where it is
+            if std::fs::create_dir_all(dir.join(OLD)).is_ok() && std::fs::rename(&path, dir.join(OLD).join(&name)).is_ok() {
+                self.moved += 1;
+            }
+        }
     }
 }
 
@@ -144,6 +178,9 @@ impl Session {
                         let path = sub.join(format!("{who}_{:02}{label}.wav", i + 1));
                         written.save(path, &self.finish(r, &slice::render(r, &p, s)), self.export.format)?;
                     }
+                    if !cuts.is_empty() {
+                        written.tidy(&sub, &who);
+                    }
                 }
             }
         }
@@ -169,6 +206,16 @@ mod tests {
     use super::*;
     use crate::{Grid, MIX, SAMPLE_RATE};
     use std::sync::Arc;
+
+    #[test]
+    fn knows_its_own_slices() {
+        for yes in ["bass_01.wav", "bass_12_E1.wav", "bass_07_C#4.wav", "bass_07_A-1.wav", "bass_103_kick.wav"] {
+            assert!(is_slice_name(yes, "bass"), "{yes}");
+        }
+        for no in ["bass_1.wav", "bass_01_my take.wav", "bass_01_E.wav", "bass_01_EE1.wav", "bass_01_E##1.wav", "bass_01_E1.mp3", "bass.wav", "sub bass_01.wav", "bass_01_E1_loud.wav"] {
+            assert!(!is_slice_name(no, "bass"), "{no}");
+        }
+    }
 
     #[test]
     fn names_are_portable() {
@@ -228,6 +275,23 @@ mod tests {
         twin.chain.normalize = false;
         twin.chain.gain_db = 24.0;
         assert_eq!(s.export_region(&stems, &twin, &tmp).unwrap().clipped, 1);
+
+        // fewer slices than last time: the extra ones make way, other files stay
+        let hits: Vec<f32> = (0..SAMPLE_RATE as usize * 16).map(|i| { let t = i as f32 / SAMPLE_RATE as f32 % 0.5; (t * 1400.0).sin() * (-t * 30.0).exp() * 0.5 }).collect();
+        stems.0.insert("drums".into(), Arc::new(Audio::new(SAMPLE_RATE, vec![hits.clone(), hits])));
+        let mut cut = Region { kind: Kind::Slices, ..Region::new(3, 2.0, 6.0, vec!["drums".into()]) };
+        let first = s.export_region(&stems, &cut, &tmp).unwrap();
+        assert!(first.files.len() >= 6 && first.moved == 0, "{first:?}");
+        let sub = first.files[0].parent().unwrap().to_path_buf();
+        for mine in ["drums_99_mix.wav", "my drums_01.wav", "drums_01.txt"] {
+            std::fs::write(sub.join(mine), b"mine").unwrap();
+        }
+        cut.slicing.min_gap_ms = 900.0;
+        let second = s.export_region(&stems, &cut, &tmp).unwrap();
+        assert!(second.files.len() < first.files.len() && second.moved > 0, "{second:?}");
+        let count = |d: &Path| std::fs::read_dir(d).unwrap().flatten().filter(|e| e.path().is_file()).count();
+        assert_eq!(count(&sub), second.files.len() + 3);
+        assert_eq!(count(&sub.join(OLD)), second.moved);
 
         // a stem the model does not have is an error, not a silent file
         twin.stems.push("guitar".into());

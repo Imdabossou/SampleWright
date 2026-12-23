@@ -6,8 +6,11 @@
 //! the cpal callback only mixes.
 
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use cpal::ErrorKind;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sw_audio::Audio;
 
@@ -28,8 +31,41 @@ struct Shared {
     master: f32,
 }
 
+/// What the output stream tells the player.
+#[derive(Clone, Default)]
+struct Health {
+    /// The device is gone, or its settings changed: the stream has ended.
+    lost: Arc<AtomicBool>,
+    /// Counts the times the device asked for audio.
+    ticks: Arc<AtomicU64>,
+}
+
+/// This many errors in a row, with no audio asked for in between, and the
+/// stream is dead: some drivers then repeat the same error without a pause.
+const HOPELESS: u32 = 20;
+
+/// A change to the sound output, to tell the user about.
+pub enum Output {
+    Lost,
+    Back,
+}
+
+/// How often to look for a sound device after losing one.
+const RETRY: Duration = Duration::from_secs(2);
+/// A playing stream that asks for nothing this long has died without saying so.
+const STALLED: Duration = Duration::from_secs(3);
+
 pub struct Player {
-    _stream: Option<cpal::Stream>,
+    stream: Option<cpal::Stream>,
+    health: Health,
+    /// Gets [`Player::watch`] called, also while the window is idle.
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// The last tick count, and when it was first seen.
+    beat: (u64, Instant),
+    /// When to look for a device again, after one was lost.
+    retry: Option<Instant>,
+    /// The lanes as given to [`Player::load`], for a device with another rate.
+    source: Vec<Arc<Audio>>,
     shared: Arc<Mutex<Shared>>,
     pub rate: u32,
     pub error: Option<String>,
@@ -44,7 +80,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new() -> Player {
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Player {
         let shared = Arc::new(Mutex::new(Shared {
             lanes: Vec::new(),
             gains: Vec::new(),
@@ -55,12 +91,18 @@ impl Player {
             preview_pos: 0,
             master: 1.0,
         }));
-        let (stream, rate, error) = match open_stream(shared.clone()) {
+        let health = Health::default();
+        let (stream, rate, error) = match open_stream(shared.clone(), health.clone(), wake.clone()) {
             Ok((s, r)) => (Some(s), r, None),
             Err(e) => (None, 48_000, Some(e)),
         };
         Player {
-            _stream: stream,
+            stream,
+            health,
+            wake,
+            beat: (0, Instant::now()),
+            retry: None,
+            source: Vec::new(),
             shared,
             rate,
             error,
@@ -92,12 +134,18 @@ impl Player {
             s.gains.clear();
             s.pos = 0;
         }
+        self.source = lanes;
+        self.prepare();
+    }
+
+    /// Resamples the lanes for the device, in the background.
+    fn prepare(&mut self) {
         self.loading = None;
         self.frames = 0;
-        if lanes.is_empty() {
+        if self.source.is_empty() {
             return;
         }
-        let rate = self.rate;
+        let (rate, lanes) = (self.rate, self.source.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             use rayon::prelude::*;
@@ -105,6 +153,68 @@ impl Player {
             let _ = tx.send(bufs);
         });
         self.loading = Some(rx);
+    }
+
+    /// True if there is a sound device to play on; looks for one if there was none.
+    pub fn connect(&mut self) -> bool {
+        if self.stream.is_some() {
+            return true;
+        }
+        self.health = Health::default();
+        match open_stream(self.shared.clone(), self.health.clone(), self.wake.clone()) {
+            Ok((stream, rate)) => {
+                self.stream = Some(stream);
+                self.error = None;
+                self.retry = None;
+                self.beat = (0, Instant::now());
+                if rate != self.rate {
+                    let same_time = |f: usize| (f as f64 * rate as f64 / self.rate as f64).round() as usize;
+                    {
+                        let mut s = self.lock();
+                        s.pos = same_time(s.pos);
+                        s.looping = None; // the window sets it again
+                        s.lanes.clear();
+                        s.gains.clear();
+                    }
+                    self.rate = rate;
+                    self.prepare();
+                }
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+
+    /// Call every frame: notices a lost sound device, stops the playback (music
+    /// should not jump from headphones to speakers) and looks for one again.
+    pub fn watch(&mut self) -> Option<Output> {
+        let now = Instant::now();
+        if self.stream.is_some() {
+            let ticks = self.health.ticks.load(Ordering::Relaxed);
+            if ticks != self.beat.0 || !self.is_playing() {
+                self.beat = (ticks, now);
+            }
+            if !self.health.lost.load(Ordering::Relaxed) && now - self.beat.1 < STALLED {
+                return None;
+            }
+            self.stop();
+            self.stream = None;
+            self.retry = Some(now);
+            return Some(Output::Lost);
+        }
+        if self.retry? > now {
+            return None;
+        }
+        self.retry = Some(now + RETRY);
+        self.connect().then_some(Output::Back)
+    }
+
+    /// When [`Player::watch`] has something to do next, while there is no device.
+    pub fn next_retry(&self) -> Option<Duration> {
+        self.retry.map(|t| t.saturating_duration_since(Instant::now()))
     }
 
     /// Something is being prepared: keep calling [`Player::poll`].
@@ -237,7 +347,7 @@ impl Player {
     }
 }
 
-fn open_stream(shared: Arc<Mutex<Shared>>) -> Result<(cpal::Stream, u32), String> {
+fn open_stream(shared: Arc<Mutex<Shared>>, health: Health, wake: Arc<dyn Fn() + Send + Sync>) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no audio output device")?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
@@ -245,13 +355,27 @@ fn open_stream(shared: Arc<Mutex<Shared>>) -> Result<(cpal::Stream, u32), String
     let channels = config.channels() as usize;
     let format = config.sample_format();
     let config: cpal::StreamConfig = config.into();
-    let err = |e| eprintln!("audio stream error: {e}");
+    let Health { lost, ticks } = health;
+    let (asked, mut last, mut repeats) = (ticks.clone(), 0, 0);
+    let err = move |e: cpal::Error| {
+        let now = asked.load(Ordering::Relaxed);
+        repeats = if now == last { repeats + 1 } else { 1 };
+        last = now;
+        if repeats <= 3 {
+            eprintln!("audio stream error: {e}");
+        }
+        let gone = matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated | ErrorKind::HostUnavailable);
+        if (gone || repeats >= HOPELESS) && !lost.swap(true, Ordering::Relaxed) {
+            wake();
+        }
+    };
 
     macro_rules! build {
         ($t:ty) => {
             device.build_output_stream(
                 config.clone(),
                 move |data: &mut [$t], _| {
+                    ticks.fetch_add(1, Ordering::Relaxed);
                     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
                     let master = s.master;
                     for frame in data.chunks_mut(channels) {

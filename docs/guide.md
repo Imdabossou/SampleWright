@@ -27,7 +27,8 @@
    - **One-shot:** a single sample starting on a zero crossing, with fades
    - **Slices:** one file per note or hit, found by onset detection. Bass
      and melodic notes are named by pitch (`bass_07_E1.wav`); drum hits are
-     sorted into kick, snare and hat.
+     sorted into kick, snare and hat. If you export the same region again with
+     fewer cuts, the slices that are no longer in it move to a folder `old`.
 
 Files are named so your DAW's browser explains them:
 `Funkorama_bass groove_100bpm_bars13-16.wav`. You can export WAV at 16-bit,
@@ -63,6 +64,7 @@ runs on the CPU, which is several times slower. To force the CPU, use Tools > Se
 | Space | play / pause the song (stops a preview) |
 | L | loop playback over the selection or region |
 | M / S buttons | mute / solo a lane while you listen |
+| Slider beside them | the lane's volume while you listen (double-click: back to 0 dB); exports are not affected |
 | Ctrl + scroll, or pinch | zoom; scroll moves along the song |
 | Ctrl+E | export the selected region |
 | Ctrl+D | duplicate the region, for example to export it both as a loop and as slices |

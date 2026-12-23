@@ -21,7 +21,7 @@ use sw_models::download::Asset;
 
 use crate::filter_view::{self, Spectrum};
 use crate::history::History;
-use crate::player::Player;
+use crate::player::{Output, Player};
 use crate::theme;
 use crate::timeline::{LaneState, Timeline, capitalise};
 
@@ -183,7 +183,10 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        let mut player = Player::new();
+        let mut player = Player::new({
+            let ctx = cc.egui_ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        });
         player.set_master(prefs.volume);
         let mut timeline = Timeline::default();
         timeline.snap = prefs.snap;
@@ -390,6 +393,9 @@ impl App {
                     (_, 0) => format!("Exported {n} file{} to {}", if n == 1 { "" } else { "s" }, dir.display()),
                     (_, c) => format!("Exported {n} file{}, but {c} clip{}: lower the gain, turn on Normalise, or use 32-bit float", if n == 1 { "" } else { "s" }, if c == 1 { "s" } else { "" }),
                 };
+                if written.moved > 0 {
+                    self.status += &format!(". {} left over from the last export moved to \"old\"", written.moved);
+                }
                 if n > 0 {
                     self.last_export = Some(dir);
                 }
@@ -495,6 +501,10 @@ impl App {
         let (Some(s), Some(stems)) = (&self.session, &self.stems) else { return };
         let Some(r) = s.regions.iter().find(|r| r.id == id) else { return };
         let (r, stems) = (r.clone(), stems.clone());
+        if !self.player.connect() {
+            self.no_output();
+            return;
+        }
         let target = Some((id, slice_index));
         let restart = self.previewing != target;
         match slice_index {
@@ -574,9 +584,15 @@ impl App {
             self.stop_preview();
         } else if self.player.is_playing() {
             self.player.pause();
-        } else {
+        } else if self.player.connect() {
             self.player.play();
+        } else {
+            self.no_output();
         }
+    }
+
+    fn no_output(&mut self) {
+        self.status = format!("No audio output: {}", self.player.error.as_deref().unwrap_or("no device"));
     }
 
     // ------------------------------------------------------------ input
@@ -1377,6 +1393,14 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
         self.player.poll();
+        match self.player.watch() {
+            Some(Output::Lost) => {
+                self.stop_preview();
+                self.status = "The sound device is gone. Playback stopped; it can go on as soon as there is one again.".into();
+            }
+            Some(Output::Back) => self.status = "Sound is back".into(),
+            None => {}
+        }
 
         // dropped files
         let dropped: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
@@ -1410,6 +1434,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         } else if self.job.is_some() || self.preview_due.is_some() || self.dirty.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(wait) = self.player.next_retry() {
+            ctx.request_repaint_after(wait);
         }
         if self.player.busy() {
             ctx.request_repaint_after(Duration::from_millis(20));
@@ -1472,6 +1499,11 @@ impl eframe::App for App {
                 && let Some(l) = self.lanes.get_mut(i)
             {
                 l.solo = !l.solo;
+            }
+            if let Some((i, g)) = ev.set_gain
+                && let Some(l) = self.lanes.get_mut(i)
+            {
+                l.gain = g;
             }
             if let Some(id) = ev.preview_region {
                 self.preview(id, None);

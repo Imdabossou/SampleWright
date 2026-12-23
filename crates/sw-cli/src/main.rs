@@ -205,6 +205,9 @@ fn report(w: &Written) {
         println!("{}", f.display());
     }
     eprintln!("{} file(s) written", w.files.len());
+    if w.moved > 0 {
+        eprintln!("{} slice(s) left over from the last export moved to the folder \"old\"", w.moved);
+    }
     if w.clipped > 0 {
         eprintln!("warning: {} of them clip (too loud for the format): lower --gain, or use --normalize or --format 32f", w.clipped);
     }

@@ -32,6 +32,9 @@ pub struct Slice {
     pub strength: f32,
 }
 
+/// What [`Slice::label`] can be for drums.
+pub const DRUMS: [&str; 3] = ["kick", "snare", "hat"];
+
 /// Rough drum type from where the hit's energy sits: kick (lows), hat or
 /// cymbal (highs), otherwise snare/tom.
 fn drum_type(x: &[f32], sr: u32) -> &'static str {

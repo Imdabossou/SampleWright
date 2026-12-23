@@ -28,6 +28,8 @@ Desktop app that separates songs into stems (Demucs v4 through vendored demucs-r
 - Resample loops with `resample_loop`. A plain resample treats the ends as silence, and the loop ticks.
 - The beat tracker works in 20 ms steps. Take the tempo from `Grid::bpm`, never from single beats.
 - A separation takes minutes, and regions can be edited meanwhile: `separate::open` reads the session again before saving it.
+- A sound device can vanish at any time: `Player::watch` notices, and `Player::connect` opens the next one, maybe at another sample rate.
+- Never delete files in the export folder. Slices left over from an earlier export move to `old`.
 - Don't send `ViewportCommand::Title` every frame. It forces continuous repaints and burns CPU while idle.
 - Model files are checked by size and SHA-256. Changing a model means updating the `models-1` release and the checksums together.
 - Windows and macOS bundles are built by CI but have barely been run on real machines.

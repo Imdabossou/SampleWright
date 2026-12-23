@@ -30,6 +30,7 @@ pub struct Selection {
 
 #[derive(Debug, Clone, Copy)]
 enum Drag {
+    Gain { lane: usize },
     Select { anchor: f64, lane: usize },
     Seek,
     Edge { id: u64, start: bool },
@@ -60,6 +61,8 @@ pub struct Events {
     pub region_changed: bool,
     pub toggle_mute: Option<usize>,
     pub toggle_solo: Option<usize>,
+    /// A lane's listening volume was set.
+    pub set_gain: Option<(usize, f32)>,
     pub preview_region: Option<u64>,
 }
 
@@ -254,6 +257,8 @@ impl Timeline {
                         ev.toggle_mute = Some(i);
                     } else if so.contains(pos) {
                         ev.toggle_solo = Some(i);
+                    } else if gain_slider(rect.left(), top).expand2(vec2(6.0, 0.0)).contains(pos) {
+                        self.drag = Some(Drag::Gain { lane: i });
                     }
                 }
             } else if pos.y < lanes_top {
@@ -283,6 +288,7 @@ impl Timeline {
                     self.scroll_t = (pos.x - scroll_rect.left()) as f64 / scroll_rect.width() as f64 * total - grab;
                     self.clamp_scroll(duration);
                 }
+                Drag::Gain { lane } => ev.set_gain = Some((lane, slider_gain((pos.x - gain_slider(rect.left(), 0.0).left()) / GAIN_W))),
                 Drag::Seek => ev.seek = Some(t.clamp(0.0, duration)),
                 Drag::Select { anchor, lane } => {
                     let t = snap(t, self).clamp(0.0, duration);
@@ -339,6 +345,9 @@ impl Timeline {
                     self.selection = None;
                     ev.seek = Some(if mods.alt { x2t(pos.x, self) } else { anchor }.clamp(0.0, duration));
                 }
+            }
+            if double && let Some(Drag::Gain { lane }) = self.drag {
+                ev.set_gain = Some((lane, 1.0));
             }
             self.drag = None;
             // (a double click counts when its button comes up)
@@ -537,7 +546,16 @@ impl Timeline {
                 painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, pal.beat_line.gamma_multiply(3.0)), StrokeKind::Inside);
                 painter.text(r.center(), Align2::CENTER_CENTER, txt, FontId::proportional(11.0), if on { Color32::BLACK } else { pal.dim });
             }
-            if st.gain != 1.0 {
+            let g = gain_slider(rect.left(), top);
+            if g.bottom() <= top + lane_h {
+                let (y, x) = (g.center().y, g.left() + GAIN_W * gain_slider_at(st.gain));
+                painter.line_segment([pos2(g.left(), y), pos2(g.right(), y)], Stroke::new(3.0, pal.beat_line.gamma_multiply(3.0)));
+                painter.line_segment([pos2(g.left(), y), pos2(x, y)], Stroke::new(3.0, pal.dim));
+                painter.circle_filled(pos2(x, y), 5.0, if st.mute { pal.dim } else { pal.text });
+            }
+            if st.gain <= 0.0 {
+                painter.text(pos2(x0 - 8.0, top + 8.0), Align2::RIGHT_TOP, "off", FontId::proportional(10.5), pal.dim);
+            } else if st.gain != 1.0 {
                 painter.text(pos2(x0 - 8.0, top + 8.0), Align2::RIGHT_TOP, format!("{:+.0} dB", sw_audio::gain_to_db(st.gain)), FontId::proportional(10.5), pal.dim);
             }
         }
@@ -557,7 +575,46 @@ fn header_buttons(left: f32, top: f32) -> (Rect, Rect) {
     (m, m.translate(vec2(26.0, 0.0)))
 }
 
+/// Width of the lane volume slider.
+const GAIN_W: f32 = 66.0;
+/// Its range; the left end is silence.
+const GAIN_DB: (f32, f32) = (-40.0, 6.0);
+
+/// The volume slider of the lane header whose top is at `top`.
+fn gain_slider(left: f32, top: f32) -> Rect {
+    Rect::from_min_size(pos2(left + 72.0, top + 27.0), vec2(GAIN_W, 16.0))
+}
+
+/// The gain for a slider position (0 to 1), with 0 dB easy to hit.
+fn slider_gain(x: f32) -> f32 {
+    let db = GAIN_DB.0 + (GAIN_DB.1 - GAIN_DB.0) * x.clamp(0.0, 1.0);
+    match db {
+        d if d <= GAIN_DB.0 => 0.0,
+        d if d.abs() < 1.0 => 1.0,
+        d => sw_audio::db_to_gain(d),
+    }
+}
+
+fn gain_slider_at(gain: f32) -> f32 {
+    if gain <= 0.0 { 0.0 } else { ((sw_audio::gain_to_db(gain) - GAIN_DB.0) / (GAIN_DB.1 - GAIN_DB.0)).clamp(0.0, 1.0) }
+}
+
 pub fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_volume_slider_goes_both_ways() {
+        assert_eq!(slider_gain(-1.0), 0.0);
+        assert_eq!(slider_gain(gain_slider_at(1.0)), 1.0);
+        assert!((sw_audio::gain_to_db(slider_gain(2.0)) - 6.0).abs() < 1e-3);
+        for x in [0.1, 0.5, 0.7, 1.0] {
+            assert!((gain_slider_at(slider_gain(x)) - x).abs() < 1e-3, "{x}");
+        }
+    }
 }

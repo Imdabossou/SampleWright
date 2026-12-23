@@ -1,0 +1,18 @@
+# An empty stand-in for burn's Candle backend, which SampleWright does not use.
+# burn lists it as an optional dependency, and that alone put candle-core and its
+# old `zip` (eight security advisories) in Cargo.lock. See third_party/PATCHES.md.
+[package]
+name = "burn-candle"
+version = "0.20.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+accelerate = []
+cuda = []
+default = ["std"]
+doc = ["default"]
+metal = []
+std = []
+tracing = []
