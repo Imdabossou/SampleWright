@@ -275,12 +275,19 @@ fn package(args: &[String]) -> Result<()> {
         fs::create_dir_all(contents.join("Resources"))?;
         fs::write(contents.join("Info.plist"), info_plist(&version))?;
         if Command::new("iconutil").arg("--help").output().is_ok() {
+            // the app draws its own icon, so it takes one that runs on this machine
+            let drawer = if triple == host_triple()? {
+                app_exe.clone()
+            } else {
+                run(cargo().args(["build", "--release", "--locked", "-p", "sw-app"]))?;
+                root.join("target/release/samplewright")
+            };
             let iconset = dist.join("samplewright.iconset");
             fs::create_dir_all(&iconset)?;
             for s in [16u32, 32, 128, 256, 512] {
                 for (scale, suffix) in [(1, ""), (2, "@2x")] {
                     let f = iconset.join(format!("icon_{s}x{s}{suffix}.png"));
-                    run(Command::new(&app_exe).arg("--write-icon").arg(&f).arg((s * scale).to_string()))?;
+                    run(Command::new(&drawer).arg("--write-icon").arg(&f).arg((s * scale).to_string()))?;
                 }
             }
             run(Command::new("iconutil").arg("-c").arg("icns").arg(&iconset).arg("-o").arg(contents.join("Resources/samplewright.icns")))?;
@@ -303,6 +310,12 @@ fn package(args: &[String]) -> Result<()> {
     if flag("--with-models") {
         // found next to the executable, see sw_models::model_dirs
         copy_dir(&root.join("models"), &prog_dir.join("models"))?;
+    }
+    if plat.starts_with("macos") && cfg!(target_os = "macos") && !flag("--with-models") {
+        // an ad-hoc signature over the whole app: with only the linker's one on
+        // the program inside, macOS calls a downloaded app damaged
+        // (model files among the programs can't be signed)
+        run(Command::new("codesign").args(["--force", "--deep", "--sign", "-"]).arg(out.join("SampleWright.app")))?;
     }
     if plat.starts_with("linux") {
         fs::copy(root.join("assets/samplewright.png"), out.join("samplewright.png"))?;

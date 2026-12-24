@@ -26,7 +26,9 @@ Get the bundle for your system from the [latest release](https://github.com/Imda
 
 - **Linux:** `.AppImage` or `.tar.gz`
 - **Windows:** `.zip`
-- **macOS (Apple Silicon):** `.zip` holding the `.app`
+- **macOS (Apple Silicon):** `.zip` holding the `.app`. It is not notarised by
+  Apple: if macOS refuses to open it the first time, use *Open Anyway* in
+  System Settings > Privacy & Security
 
 On first start it offers to download its AI models (about 140 MB). The [user guide](docs/guide.md) covers the workflow, controls, tips and the command-line tool.
 

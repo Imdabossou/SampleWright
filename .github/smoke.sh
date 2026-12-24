@@ -8,9 +8,9 @@ cli=$(find dist -type f \( -name samplewright-cli -o -name samplewright-cli.exe 
 if [ "$(uname)" = Darwin ]; then
   app=$(find dist -maxdepth 2 -name SampleWright.app | head -1)
   gui=$app/Contents/MacOS/samplewright
+  codesign --verify --deep --strict --verbose=2 "$app"
   for f in "$gui" "$cli"; do
     lipo -archs "$f"
-    codesign --verify --verbose "$f" # Apple chips refuse to run unsigned programs
   done
   if ! lipo -archs "$cli" | grep -q "$(uname -m)"; then
     # packaged for the other kind of Mac: try the same code built for this one
