@@ -5,6 +5,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cli=$(find dist -type f \( -name samplewright-cli -o -name samplewright-cli.exe \) | grep -v AppDir | head -1)
+if [ "$(uname)" = Darwin ]; then
+  app=$(find dist -maxdepth 2 -name SampleWright.app | head -1)
+  gui=$app/Contents/MacOS/samplewright
+  for f in "$gui" "$cli"; do
+    lipo -archs "$f"
+    codesign --verify --verbose "$f" # Apple chips refuse to run unsigned programs
+  done
+  if ! lipo -archs "$cli" | grep -q "$(uname -m)"; then
+    # packaged for the other kind of Mac: try the same code built for this one
+    cargo build --release --locked -p sw-app -p sw-cli
+    cli=target/release/samplewright-cli gui=target/release/samplewright
+  fi
+fi
 echo "trying $cli"
 py=$(command -v python3 || command -v python)
 "$py" - <<'P'
@@ -22,8 +35,7 @@ P
 "$cli" loop smoke.wav --stems bass --from 1 --to 3 --out smoke-out
 [ "$(find smoke-out -name '*.wav' -size +100k | wc -l)" -eq 1 ]
 if [ "$(uname)" = Darwin ]; then
-  app=$(find dist -maxdepth 2 -name SampleWright.app | head -1)
-  "$app/Contents/MacOS/samplewright" smoke.wav > app.log 2>&1 &
+  "$gui" smoke.wav > app.log 2>&1 &
   pid=$!
   sleep 15
   screencapture -x macos-window.png || true

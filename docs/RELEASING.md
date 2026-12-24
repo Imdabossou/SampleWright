@@ -7,6 +7,10 @@
    push it. The `build` workflow tests, builds the Linux, Windows and macOS
    bundles and publishes them as the release "SampleWright vX.Y.Z".
 
+The macOS bundle is for Apple chips but built on an Intel machine, because
+GitHub often has no other free. `.github/smoke.sh` runs the same code built for
+Intel there, and only checks the signature of the packaged one.
+
 ## Model files
 
 The model weights live in a separate release, `models-1`, so app releases stay
